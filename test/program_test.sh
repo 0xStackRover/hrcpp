@@ -83,7 +83,12 @@ int main()
     }
 }
 END
-flags='-g -O1 -fPIC -fpatchable-function-entry=16 -fno-inline -fsemantic-interposition'
+flags='-g -O1 -fPIC -fpatchable-function-entry=16 -fno-inline'
+# Clang older than 11 has no -fsemantic-interposition and needs none.
+if echo 'int x;' | ${CXX:-g++} -fsemantic-interposition -x c++ -c - -o probe.o 2>/dev/null; then
+    flags="$flags -fsemantic-interposition"
+fi
+rm -f probe.o
 cat > Makefile <<END
 FLAGS = $flags \$(EXTRA)
 app: main.o game.o other.o libengine.so
