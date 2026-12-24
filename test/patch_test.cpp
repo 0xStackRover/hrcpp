@@ -1,24 +1,10 @@
-#define HRCPP_IMPLEMENTATION
-#include "hrcpp.h"
+#include "support.h"
 
-#include <cstdio>
-#include <cstdlib>
+using test::waitForReload;
 
-#define CHECK(x) do { if (!(x)) { std::printf("FAILED line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
-
-static void write(const std::string& path, const std::string& text) { std::ofstream(path) << text; }
-
-static bool waitForReload(hrcpp::HotReloader& reloader)
+static void write(const std::string& path, const std::string& text)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    const std::string previousError = reloader.error();
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        if (reloader.update()) return true;
-        if (reloader.error() != previousError && !reloader.error().empty()) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return false;
+    std::ofstream(path) << text;
 }
 
 // game.cpp holds state and behaviour; BONUS and EXTRA are what each edit changes.
@@ -28,14 +14,19 @@ static std::string game(int bonus, const std::string& extra = "", const std::str
            "int score = 0;\n"
            "std::vector<std::string> history;\n"
            "std::string title = \"a title long enough to live on the heap, not inline\";\n"
-           "int table[" + size + "];\n"
-           "static int scale() { return " + std::to_string(bonus) + "; }\n"
+           "int table[" +
+           size +
+           "];\n"
+           "static int scale() { return " +
+           std::to_string(bonus) +
+           "; }\n"
            "int Shape::area() const { return scale(); }\n"
            "Shape* makeShape() { static Shape shape; return &shape; }\n"
            "int bonus() { return scale(); }\n"
            "HR_EXPORT void play() { score += bonus(); history.push_back(title); table[0] = score; }\n"
            "HR_EXPORT int total() { return score; }\n"
-           "HR_EXPORT int entries() { return (int)history.size(); }\n" + extra;
+           "HR_EXPORT int entries() { return (int)history.size(); }\n" +
+           extra;
 }
 
 int main(int argc, char** argv)

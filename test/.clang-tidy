@@ -1,0 +1,3 @@
+# A test that throws has failed: letting it escape main is the point.
+InheritParentConfig: true
+Checks: "-bugprone-exception-escape"

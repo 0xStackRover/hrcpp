@@ -3,6 +3,7 @@
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 dir=$(mktemp -d)
+export TMPDIR="$dir" # killed hosts leave their build folders there
 group=
 cleanup() {
     test -z "$group" || kill -TERM "-$group" 2>/dev/null || true

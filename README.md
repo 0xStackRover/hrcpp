@@ -9,7 +9,9 @@ restarting by hand.
 - **`hrcpp.h` library**: swaps new code into a running C++ host, keeping its
   state. For game engines, servers, simulations and other long-running apps.
 
-Linux only. A development tool, not for shipping to your users.
+**Linux only** (tested on Ubuntu 20.04 to 26.04, x86-64). macOS and native
+Windows are not supported; see [platform status](docs/PLATFORMS.md). A
+development tool, not for shipping to your users.
 
 ## Install
 
@@ -208,69 +210,6 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
   program. For another one, define `HRCPP_COMPILER "g++-14"` next to
   `HRCPP_IMPLEMENTATION`, or call `setCompiler`.
 
-## Examples and tests
-
-[`examples/`](examples/README.md) has one for each way of using hrcpp.
-
-    cmake -S . -B build
-    cmake --build build
-    ctest --test-dir build --output-on-failure
-
-## How it works
-
-C++ is a compiled language, and hrcpp does not change that. It runs your
-compiler **while your program is running** and loads the result. Nothing is
-interpreted, and no machine code is patched in memory.
-
-```mermaid
-flowchart LR
-    save([You save a file]) --> scan[Scan: file times and sizes]
-    scan --> compile[Compile changed files, in parallel]
-    compile --> link[Link a new .so]
-    link --> load[dlopen it]
-    load --> hook[onReload]
-    hook --> unload[dlclose the old one]
-    compile -- error --> keep[Old code keeps running]
-    link -- error --> keep
-```
-
-## Architecture
-
-The diagram above is the default module swap. With patching, the link step takes
-only recompiled files, and after `dlopen` a jump is written over each old
-function. Symbols are read from the library's ELF symbol table. The jumps are
-removed again before anything is unloaded.
-
-```
-include/hrcpp.h        the whole library: HotReloader
-tools/hrcpp.cpp        the hrcpp command
-install.sh             installer
-examples/              one per way of using it
-test/                  library, patching, command and example tests
-CMakeLists.txt, cmake/ build, install, find_package
-```
-
-The **host** is your program and owns all long-lived state. The **module** is the
-code in the watched directories, built into one shared library. They share only
-`HR_EXPORT` functions, looked up by name.
-
-**Threads.** You call `update()` from one thread. Scanning and compiling run in
-the background. Loading, `onReload` and unloading run inside `update()`, on your
-thread, so your code is never swapped while that thread is running it.
-
-**When a file is recompiled.** The compiler lists each file's headers (`-MD`).
-A file is rebuilt when it or one of those headers changes, or when the compile
-options change. A build starts once two scans agree, so a half-saved file is not
-compiled. Changing only compile or link options, or rebuilding a library you
-linked, does not start one: save a source file or call `build()`.
-
-**Loading.** Each build is a new file name in a private temporary directory, so
-the loader never returns a cached copy, and a failed build cannot damage the
-running one. On GCC, `-fno-gnu-unique` lets the old library really unload.
-
-**The command** does not use any of the loading. It watches files, runs your
-build command with `sh -c`, and restarts your program in its own process group.
-
 ## Rules
 
 - **Keep state in the host.** Module globals reset on every module swap.
@@ -286,12 +225,16 @@ build command with `sh -c`, and restarts your program in its own process group.
 - Use one `HotReloader` from one thread. A killed program leaves its build
   folder, `hrcpp-*`, in `$TMPDIR` or `/tmp`.
 
-## Code graph
+## Documentation
 
-[Graphify](https://pypi.org/project/graphifyy/) maps the code for AI assistants. Its output is not committed.
-
-    pip install graphifyy
-    graphify update .
+| | |
+|---|---|
+| [Examples](examples/README.md) | one for each way of using hrcpp |
+| [Platform status](docs/PLATFORMS.md) | what is tested, what is not supported |
+| [Architecture](docs/ARCHITECTURE.md) | how a reload works |
+| [Decisions](docs/adr/README.md) | why it works that way |
+| [Conventions](docs/CONVENTIONS.md) | rules for the code |
+| [Contributing](CONTRIBUTING.md) | build, test, propose a change |
 
 ## License
 

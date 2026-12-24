@@ -61,4 +61,54 @@ mkdir fresh && cd fresh
 grep -q '^build = c++' .hrcpp
 if "$hrcpp" init 2>/dev/null; then echo "FAILED: init overwrote"; exit 1; fi
 cd ..
+
+# arguments and .hrcpp mistakes are refused with a message
+refused() { # $1: expected text, rest: arguments
+    want=$1
+    shift
+    if "$hrcpp" "$@" > usage 2>&1; then echo "FAILED: accepted $*"; exit 1; fi
+    grep -q -- "$want" usage || { echo "FAILED: no '$want' for $*"; cat usage; exit 1; }
+}
+"$hrcpp" --help | grep -q '^usage:'
+refused usage: --nonsense
+refused usage: -w
+refused "cannot watch" -w no-such-directory -b true
+refused "no daemon" stop
+mkdir bad && cd bad
+refused usage: # nothing to do and no .hrcpp
+printf 'biuld = make\n' > .hrcpp
+refused "line 1"
+cd ..
+
+# .hrcpp with Windows line endings and comments; -e without a dot; excluded and build-tree files ignored
+mkdir opts opts/skip opts/out && cd opts
+printf '# comment\r\n\r\nexclude = skip\r\nextension = txt\r\nbuild = echo built >> ../runs\r\n' > .hrcpp
+: > out/CACHEDIR.TAG
+rm -f ../runs
+"$hrcpp" 2> ../log &
+pid=$!
+cd ..
+wait_for "built "
+echo x > opts/skip/a.txt
+echo x > opts/out/a.txt
+echo x > opts/.hidden.txt
+sleep 1
+wait_for "built "
+echo x > opts/a.txt
+wait_for "built built "
+kill "$pid"
+wait "$pid"
+pid=
+
+# a program that exits is reported, and started again after the next change
+rm -f runs
+"$hrcpp" -w src -b true -- sh -c 'echo ran >> runs' 2> log &
+pid=$!
+wait_for "ran "
+echo four > src/a.cpp
+wait_for "ran ran "
+grep -q "program exited" log
+kill "$pid"
+wait "$pid"
+pid=
 echo OK
