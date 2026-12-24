@@ -89,6 +89,55 @@ target_link_libraries(your_app PRIVATE hrcpp::hrcpp)
 
 Run `build/hrcpp_example`, then edit `example/game/game.cpp`.
 
+## How it works
+
+C++ is a compiled language, and hrcpp does not change that. It runs your
+compiler **while your program is running** and loads the result. Nothing is
+interpreted, and no machine code is patched in memory.
+
+```mermaid
+flowchart LR
+    save([You save a file]) --> scan[Scan: file times and sizes]
+    scan --> compile[Compile changed files, in parallel]
+    compile --> link[Link a new .so]
+    link --> load[dlopen it]
+    load --> hook[onReload]
+    hook --> unload[dlclose the old one]
+    compile -- error --> keep[Old code keeps running]
+    link -- error --> keep
+```
+
+## Architecture
+
+```
+include/hrcpp.h        the whole library: HotReloader
+tools/hrcpp.cpp        the hrcpp command
+example/               a host (main.cpp) and a module (game/game.cpp)
+test/                  library test and command test
+CMakeLists.txt, cmake/ build, install, find_package
+```
+
+The **host** is your program and owns all long-lived state. The **module** is the
+code in the watched directories, built into one shared library. They share only
+`HR_EXPORT` functions, looked up by name.
+
+**Threads.** You call `update()` from one thread. Scanning and compiling run in
+the background. Loading, `onReload` and unloading run inside `update()`, on your
+thread, so your code is never swapped while that thread is running it.
+
+**When a file is recompiled.** The compiler lists each file's headers (`-MD`).
+A file is rebuilt when it or one of those headers changes, or when the compile
+options change. A build starts once two scans agree, so a half-saved file is not
+compiled. Changing only compile or link options, or rebuilding a library you
+linked, does not start one: save a source file or call `build()`.
+
+**Loading.** Each build is a new file name in a private temporary directory, so
+the loader never returns a cached copy, and a failed build cannot damage the
+running one. On GCC, `-fno-gnu-unique` lets the old library really unload.
+
+**The command** does not use any of the loading. It watches files, runs your
+build command with `sh -c`, and restarts your program in its own process group.
+
 ## Rules
 
 - **Keep state in the host.** Module globals reset on every reload.
