@@ -1,19 +1,18 @@
 # Optional: include/hrcpp.h works on its own.
 cmake_minimum_required(VERSION 3.16)
-project(hrcpp VERSION 0.3.0 LANGUAGES CXX)
+project(hrcpp VERSION 0.4.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "hrcpp supports Linux only")
 endif()
 
-# The command, example and test are off when hrcpp is part of another project.
+# The command and tests are off when hrcpp is part of another project.
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(HRCPP_IS_TOP_LEVEL ON)
 else()
     set(HRCPP_IS_TOP_LEVEL OFF)
 endif()
 option(HRCPP_BUILD_TOOL "Build the hrcpp command" ${HRCPP_IS_TOP_LEVEL})
-option(HRCPP_BUILD_EXAMPLE "Build the hrcpp example" ${HRCPP_IS_TOP_LEVEL})
 option(HRCPP_BUILD_TESTS "Build the hrcpp test" ${HRCPP_IS_TOP_LEVEL})
 
 include(GNUInstallDirs)
@@ -35,13 +34,6 @@ if(HRCPP_BUILD_TOOL)
     install(TARGETS hrcpp_cli)
 endif()
 
-if(HRCPP_BUILD_EXAMPLE)
-    add_executable(hrcpp_example example/main.cpp)
-    target_link_libraries(hrcpp_example PRIVATE hrcpp::hrcpp)
-    target_compile_definitions(hrcpp_example PRIVATE
-        HRCPP_EXAMPLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/example/game")
-endif()
-
 if(HRCPP_BUILD_TESTS)
     enable_testing()
     add_executable(reload_test test/reload_test.cpp)
@@ -54,14 +46,13 @@ if(HRCPP_BUILD_TESTS)
         add_test(NAME patch_test COMMAND patch_test)
     endif()
     if(HRCPP_BUILD_TOOL)
+        add_test(NAME examples_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/examples_test.sh)
         add_test(NAME cli_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/cli_test.sh $<TARGET_FILE:hrcpp_cli>)
     endif()
 endif()
 
-set(HRCPP_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/hrcpp)
+set(HRCPP_CMAKE_DIR ${CMAKE_INSTALL_DATADIR}/cmake/hrcpp)
 install(FILES include/hrcpp.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS hrcpp EXPORT hrcppTargets)
-install(EXPORT hrcppTargets NAMESPACE hrcpp:: DESTINATION ${HRCPP_CMAKE_DIR})
 write_basic_package_version_file(hrcppConfigVersion.cmake
     COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT)
 install(FILES cmake/hrcppConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/hrcppConfigVersion.cmake

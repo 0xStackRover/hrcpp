@@ -63,6 +63,13 @@ namespace hrcpp
         // No other thread may be running module code during update(). Returns false if unsupported.
         bool setPatching(bool enabled);
 
+        // Use your own build (CMake, Ninja, cargo, zig...) instead of compiling here. The command
+        // runs with sh and must write a shared library with C symbols to `library`. For large
+        // projects and other compiled languages. Compile options and patching do not apply.
+        void setBuildCommand(const std::string& command, const std::string& library);
+        // Also watch files with this extension, e.g. ".rs". C and C++ are always watched.
+        void addWatchExtension(const std::string& extension);
+
         // Runs after new code is loaded and before the old code is unloaded.
         void onReload(std::function<void(HotReloader&)> callback);
 
@@ -125,7 +132,8 @@ namespace hrcpp
             bool patch;
         };
 
-        static Snapshot scan(const Directories& sources, const std::vector<std::string>& includes);
+        static Snapshot scan(const Directories& sources, const std::vector<std::string>& includes,
+                             const std::string& extensions);
         static Result run(const Job& job, Cache& cache);
         std::future<Result> compile(const Snapshot& files, bool patch);
         bool load(const Result& result);
@@ -139,6 +147,9 @@ namespace hrcpp
         std::vector<std::string> m_LinkOptions;
         unsigned m_Jobs = 0;
         std::string m_Compiler;
+        std::string m_BuildCommand;
+        std::string m_BuildOutput;
+        std::string m_Extensions = " "; // extra ones, space separated
         std::function<void(HotReloader&)> m_OnReload;
 
         std::string m_BuildDirectory;
@@ -329,11 +340,9 @@ namespace hrcpp
             return paths;
         }
 
-        // Runs "compiler... @response" with output in log. No shell, so no quoting.
-        inline bool invoke(const std::vector<std::string>& compiler, const std::string& response, const std::string& log)
+        // Runs a program with its output in log, and waits for it.
+        inline bool execute(std::vector<std::string> words, const std::string& log)
         {
-            std::vector<std::string> words = compiler;
-            words.push_back("@" + response);
             std::vector<char*> argv;
             for (std::string& word : words) argv.push_back(&word[0]);
             argv.push_back(nullptr);
@@ -451,6 +460,13 @@ namespace hrcpp
         }
 #endif
 
+        // No shell, so no quoting.
+        inline bool invoke(std::vector<std::string> compiler, const std::string& response, const std::string& log)
+        {
+            compiler.push_back("@" + response);
+            return execute(compiler, log);
+        }
+
         inline const char* standardFlag()
         {
             return __cplusplus > 202302L ? "-std=c++2c"
@@ -518,10 +534,17 @@ namespace hrcpp
     void HotReloader::removeLinkOption(const std::string& option) { detail::erase(m_LinkOptions, option); }
     void HotReloader::setJobs(unsigned jobs) { m_Jobs = jobs; }
     void HotReloader::setCompiler(const std::string& compiler) { m_Compiler = compiler; }
+    void HotReloader::setBuildCommand(const std::string& command, const std::string& library)
+    {
+        m_BuildCommand = command;
+        m_BuildOutput = library;
+    }
+    void HotReloader::addWatchExtension(const std::string& extension) { m_Extensions += extension + " "; }
     void HotReloader::onReload(std::function<void(HotReloader&)> callback) { m_OnReload = std::move(callback); }
 
     // shortcut: polls every file's time and size; use inotify if scanning costs too much CPU.
-    HotReloader::Snapshot HotReloader::scan(const Directories& sources, const std::vector<std::string>& includes)
+    HotReloader::Snapshot HotReloader::scan(const Directories& sources, const std::vector<std::string>& includes,
+                                            const std::string& extensions)
     {
         Snapshot files;
         std::vector<std::pair<std::string, int>> pending; // directory, mode
@@ -537,9 +560,13 @@ namespace hrcpp
             {
                 if (entry.directory)
                 {
-                    if (current.second & Recursive) pending.emplace_back(entry.path, current.second);
+                    // Build trees hold generated sources, which would retrigger the build.
+                    if ((current.second & Recursive) && access((entry.path + "/CMakeCache.txt").c_str(), F_OK) != 0 &&
+                        access((entry.path + "/CACHEDIR.TAG").c_str(), F_OK) != 0)
+                        pending.emplace_back(entry.path, current.second);
                 }
-                else if (detail::isHeader(entry.path) || (!(current.second & HeadersOnly) && detail::isSource(entry.path)))
+                else if (detail::isHeader(entry.path) || (!(current.second & HeadersOnly) &&
+                          (detail::isSource(entry.path) || detail::hasExtension(entry.path, extensions.c_str()))))
                     files[entry.path] = {entry.time, entry.size};
             }
         }
@@ -549,6 +576,21 @@ namespace hrcpp
     std::future<HotReloader::Result> HotReloader::compile(const Snapshot& files, bool patch)
     {
         m_Built = files;
+        if (!m_BuildCommand.empty())
+        {
+            const std::string base = m_BuildDirectory + "/module" + std::to_string(++m_Builds);
+            const std::string command = m_BuildCommand, output = m_BuildOutput;
+            return std::async(std::launch::async, [base, command, output]() -> Result {
+                const std::string library = base + ".so", log = base + ".log";
+                if (!detail::execute({"/bin/sh", "-c", command}, log))
+                    return {false, library, detail::readFile(log), 0, false, false};
+                // A copy under a new name: the loader would hand back the old library for the same file.
+                std::ifstream from(output, std::ios::binary);
+                if (!from || !(std::ofstream(library, std::ios::binary) << from.rdbuf()))
+                    return {false, library, "the build command did not produce " + output, 0, false, false};
+                return {true, library, "", 0, false, false};
+            });
+        }
         Job job;
         std::istringstream words(m_Compiler);
         for (std::string word; words >> word;) job.compiler.push_back(word);
@@ -821,7 +863,7 @@ namespace hrcpp
     {
         if (m_Scan.valid()) m_Scan.get();
         if (m_Pending.valid()) m_Pending.get(); // outdated, rebuild from what is on disk now
-        m_Seen = scan(m_SourceDirectories, m_IncludeDirectories);
+        m_Seen = scan(m_SourceDirectories, m_IncludeDirectories, m_Extensions);
         return load(compile(m_Seen, false).get());
     }
 
@@ -840,7 +882,9 @@ namespace hrcpp
             {
                 const Directories sources = m_SourceDirectories;
                 const std::vector<std::string> includes = m_IncludeDirectories;
-                m_Scan = std::async(std::launch::async, [sources, includes]() { return scan(sources, includes); });
+                const std::string extensions = m_Extensions;
+                m_Scan = std::async(std::launch::async,
+                    [sources, includes, extensions]() { return scan(sources, includes, extensions); });
             }
             return false;
         }

@@ -99,6 +99,23 @@ int main()
         CHECK(!reloader.build() && reloader.error().find("cannot run") != std::string::npos);
     }
 
+    // The project's own build command, here building C: large projects and other languages.
+    {
+        const std::string source = root + "/src/plugin.c", output = root + "/plugin.so";
+        write(source, "int answer(void) { return 1; }\n");
+        hrcpp::HotReloader reloader;
+        reloader.addSourceDirectory(root + "/src", false);
+        reloader.addWatchExtension(".c");
+        reloader.setBuildCommand("cc -shared -fPIC '" + source + "' -o '" + output + "'", output);
+        CHECK(reloader.build() && reloader.function<int()>("answer")() == 1);
+        write(source, "int answer(void) { return 2; }\n");
+        CHECK(waitForReload(reloader) && reloader.function<int()>("answer")() == 2);
+        write(source, "nonsense\n");
+        CHECK(!waitForReload(reloader) && reloader.function<int()>("answer")() == 2);
+        reloader.setBuildCommand("true", root + "/missing.so");
+        CHECK(!reloader.build() && reloader.error().find("did not produce") != std::string::npos);
+    }
+
     hrcpp::detail::removeTree(root);
     std::puts("OK");
 }

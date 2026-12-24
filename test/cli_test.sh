@@ -42,4 +42,23 @@ wait_for "one two "
 if kill -0 "$(cat program.pid)" 2>/dev/null; then echo "FAILED: program survived stop"; exit 1; fi
 if "$hrcpp" stop 2>/dev/null; then echo "FAILED: stopped twice"; exit 1; fi
 grep -q building .hrcpp.log
+
+# init and .hrcpp, another language's files, and a shell command that needs time to stop
+mkdir proj && cd proj && rm -f ../runs
+printf 'build = cp main.rs built\nrun = trap "echo cleaned >> ../runs; exit" TERM; cat built >> ../runs; while :; do sleep 0.1; done\n' > .hrcpp
+echo one > main.rs
+"$hrcpp" 2> ../log &
+pid=$!
+cd ..
+wait_for "one "
+echo two > proj/main.rs
+wait_for "one cleaned two "
+kill "$pid"
+wait "$pid"
+pid=
+mkdir fresh && cd fresh
+"$hrcpp" init > /dev/null
+grep -q '^build = c++' .hrcpp
+if "$hrcpp" init 2>/dev/null; then echo "FAILED: init overwrote"; exit 1; fi
+cd ..
 echo OK

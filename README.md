@@ -1,71 +1,91 @@
 # hrcpp
 
-Live reload for C++. Save a file and see the change, without restarting by hand.
+Live reload for compiled languages. Save a file and see the change, without
+restarting by hand.
 
 - **`hrcpp` command**: like nodemon or air. Watches your sources, runs your
-  build (CMake, Make, anything) and restarts your program. No code changes.
-- **`hrcpp.h` library**: swaps new code into the running program, keeping its
+  build and restarts your program. C, C++, Rust, Go, Zig and anything else with
+  a build command. No code changes.
+- **`hrcpp.h` library**: swaps new code into a running C++ host, keeping its
   state. For game engines, servers, simulations and other long-running apps.
-  One header, incremental parallel builds.
 
-Linux, C++11 and later, GCC or Clang. A development tool, not for shipping to users.
+Linux only. A development tool, not for shipping to your users.
 
 ## Install
 
-Needs CMake 3.16+ and GCC or Clang.
-
 ```bash
-git clone https://github.com/0xStackRover/hrcpp
-./hrcpp/install.sh                        # into ~/.local
-sudo ./hrcpp/install.sh /usr/local        # or for everyone
+curl -fsSL https://raw.githubusercontent.com/0xStackRover/hrcpp/master/install.sh | sh
 ```
 
-This installs the `hrcpp` command, `hrcpp.h`, and the files CMake and
-`pkg-config` look for. To remove it, delete those from the prefix.
+This downloads the latest source and compiles it with your `g++` or `clang++`
+into `~/.local`. Run it again to upgrade. For another prefix, end with
+`| sh -s -- /usr/local` (with `sudo sh`). From a clone, run `./install.sh`.
+
+To remove it, delete `bin/hrcpp`, `include/hrcpp.h`, `share/cmake/hrcpp` and
+`share/pkgconfig/hrcpp.pc` under that prefix.
 
 ## The command
 
-In your project:
+```bash
+cd your-project
+hrcpp init      # writes .hrcpp; check it
+hrcpp           # or: hrcpp -d, then hrcpp stop
+```
+
+`.hrcpp` holds what you would otherwise type, so commit it:
+
+```
+watch = src
+build = cmake --build build -j
+run = ./build/app --port 8080
+# exclude = third_party
+# extension = .proto
+```
+
+Or give everything on the command line:
 
 ```bash
 hrcpp -w src -w include -b "cmake --build build -j" -- ./build/app --port 8080
 ```
 
-It rebuilds on any change to C, C++ or CMake files and Makefiles. If the build
-fails, the old program keeps running. Hidden directories and CMake build trees
-are not watched; skip others with `-x NAME`. The program's standard input is
-closed.
+It rebuilds on changes to C, C++, Rust, Go, Zig, D, Odin, Nim, Swift and CMake
+files, Makefiles, `Cargo.toml` and `go.mod`; add others with `-e`. If the build
+fails, the old program keeps running. Hidden directories and CMake and Cargo
+build trees are not watched; skip others with `-x NAME`. The program's standard
+input is closed. `.hrcpp` runs commands, so read it before running `hrcpp` in a
+project you do not trust.
 
 ### As a daemon
 
 ```bash
-hrcpp -d -w src -b "make app" -- ./app    # returns at once
-tail -f .hrcpp.log                        # build and program output
-hrcpp stop                                # stops the program too
+hrcpp -d              # returns at once
+tail -f .hrcpp.log    # build and program output
+hrcpp stop            # stops the program too
 ```
 
-There is one daemon per directory: run `stop` where you started it. It does not
-start again after a reboot.
+One daemon per directory: run `stop` where you started it. It does not start
+again after a reboot.
 
 ## In your build scripts
 
-The command works with any build system. Add a `watch` target and everyone on
-the project gets it.
-
-CMake (`cmake --build build --target watch`):
+Nothing to install: CMake can fetch the latest hrcpp and add a `watch` target.
 
 ```cmake
-find_program(HRCPP hrcpp)
-if(HRCPP)
-    add_custom_target(watch
-        COMMAND ${HRCPP} -w ${CMAKE_SOURCE_DIR}/src
-                -b "${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target app"
-                -- $<TARGET_FILE:app>
-        USES_TERMINAL VERBATIM)
-endif()
+include(FetchContent)
+set(HRCPP_BUILD_TOOL ON)
+FetchContent_Declare(hrcpp
+    GIT_REPOSITORY https://github.com/0xStackRover/hrcpp
+    GIT_TAG master)
+FetchContent_MakeAvailable(hrcpp)
+
+add_custom_target(watch
+    COMMAND hrcpp_cli -w ${CMAKE_SOURCE_DIR}/src
+            -b "${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target app"
+            -- $<TARGET_FILE:app>
+    DEPENDS hrcpp_cli USES_TERMINAL VERBATIM)
 ```
 
-Make (`make watch`):
+With an installed copy, Make (`make watch`):
 
 ```make
 watch:
@@ -84,7 +104,29 @@ newaction {
 }
 ```
 
-## Use it
+## Large engines: your build, hrcpp's reload
+
+For a big codebase, let your build system compile and have the library load the
+result. Make the code you iterate on a shared library with `extern "C"` entry
+points, linked against the rest of the engine as a shared library:
+
+```cpp
+reloader.addSourceDirectory("game/src");
+reloader.setBuildCommand("cmake --build build --target gameplay -j",
+                         "build/libgameplay.so");
+reloader.build();
+while (running) reloader.update();
+```
+
+- Your build stays in charge of flags, caching and dependencies. Function
+  patching does not apply: each reload swaps the whole library.
+- With GCC, compile that library with `-fno-gnu-unique`, or it may not unload.
+- Other languages work if they produce a shared library with C functions; watch
+  their files with `addWatchExtension(".rs")`. Tried with Rust (`cdylib`) and Go
+  (`c-shared`). Go cannot unload, so each reload adds memory and its old
+  goroutines keep running.
+
+## The library, compiling for you
 
 Copy `include/hrcpp.h` into your project. In **one** `.cpp` file:
 
@@ -116,7 +158,7 @@ for an installed copy. With CMake, use either
 
 ```cmake
 add_subdirectory(hrcpp)            # a copy of this repository
-# or: find_package(hrcpp 0.3 REQUIRED)   # after `cmake --install build`
+# or: find_package(hrcpp REQUIRED)   # after `cmake --install build`
 target_link_libraries(your_app PRIVATE hrcpp::hrcpp)
 ```
 
@@ -166,13 +208,13 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
   program. For another one, define `HRCPP_COMPILER "g++-14"` next to
   `HRCPP_IMPLEMENTATION`, or call `setCompiler`.
 
-## Example and tests
+## Examples and tests
+
+[`examples/`](examples/README.md) has one for each way of using hrcpp.
 
     cmake -S . -B build
     cmake --build build
     ctest --test-dir build --output-on-failure
-
-Run `build/hrcpp_example`, then edit `example/game/game.cpp`.
 
 ## How it works
 
@@ -202,8 +244,9 @@ removed again before anything is unloaded.
 ```
 include/hrcpp.h        the whole library: HotReloader
 tools/hrcpp.cpp        the hrcpp command
-example/               a host (main.cpp) and a module (game/game.cpp)
-test/                  library test and command test
+install.sh             installer
+examples/              one per way of using it
+test/                  library, patching, command and example tests
 CMakeLists.txt, cmake/ build, install, find_package
 ```
 
@@ -249,3 +292,7 @@ build command with `sh -c`, and restarts your program in its own process group.
 
     pip install graphifyy
     graphify update .
+
+## License
+
+[MIT](LICENSE)

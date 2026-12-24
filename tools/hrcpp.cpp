@@ -1,4 +1,4 @@
-// hrcpp: watch C++ sources, rebuild and restart. Like nodemon or air, for any build system.
+// hrcpp: watch sources, rebuild and restart. Like nodemon or air, for any compiled language.
 #define HRCPP_IMPLEMENTATION
 #include "hrcpp.h"
 
@@ -11,20 +11,24 @@ namespace
     void stop(int) { stopping = 1; }
 
     const char* const USAGE =
-        "usage: hrcpp [-d] [-w DIR]... [-x NAME]... [-b BUILD_COMMAND] [-- PROGRAM ARGS...]\n"
+        "usage: hrcpp [-d] [-w DIR]... [-x NAME]... [-e EXT]... [-b BUILD_COMMAND] [-- PROGRAM ARGS...]\n"
+        "       hrcpp init      write a .hrcpp file for this project\n"
         "       hrcpp stop\n"
         "  -d       run as a daemon: output goes to .hrcpp.log, one per directory\n"
         "  stop     stop the daemon started in this directory\n"
         "  -w DIR   watch this directory (default: .)\n"
         "  -x NAME  skip directories or files with this name\n"
+        "  -e EXT   also watch this extension, e.g. .proto\n"
         "  -b CMD   shell command to run after a change\n"
-        "  --       program to (re)start once the build succeeds\n";
+        "  --       program to (re)start once the build succeeds\n"
+        "Without -b and --, options are read from .hrcpp in this directory.\n";
 
     void napMilliseconds(int ms) { usleep(static_cast<useconds_t>(ms) * 1000); }
 
     // Hidden directories and CMake build trees are skipped, so a build cannot retrigger itself.
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> snapshot(std::vector<std::string> pending,
-                                                                           const std::vector<std::string>& excluded)
+                                                                           const std::vector<std::string>& excluded,
+                                                                           const std::string& extensions)
     {
         std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> files;
         while (!pending.empty())
@@ -37,11 +41,13 @@ namespace
                 if (name[0] == '.' || std::find(excluded.begin(), excluded.end(), name) != excluded.end()) continue;
                 if (entry.directory)
                 {
-                    if (access((entry.path + "/CMakeCache.txt").c_str(), F_OK) != 0) pending.push_back(entry.path);
+                    if (access((entry.path + "/CMakeCache.txt").c_str(), F_OK) != 0 &&
+                        access((entry.path + "/CACHEDIR.TAG").c_str(), F_OK) != 0) // cargo's target/
+                        pending.push_back(entry.path);
                 }
                 else if (hrcpp::detail::isSource(entry.path) || hrcpp::detail::isHeader(entry.path) ||
-                         hrcpp::detail::hasExtension(entry.path, " .c .cmake ") || name == "CMakeLists.txt" ||
-                         name == "Makefile")
+                         hrcpp::detail::hasExtension(entry.path, extensions.c_str()) || name == "CMakeLists.txt" ||
+                         name == "Makefile" || name == "Cargo.toml" || name == "go.mod")
                     files[entry.path] = {entry.time, entry.size};
             }
         }
@@ -76,8 +82,16 @@ namespace
     {
         if (!child) return;
         kill(-child, SIGTERM);
-        for (int i = 0; i < 500 && waitpid(child, nullptr, WNOHANG) == 0; ++i) napMilliseconds(10);
-        if (kill(-child, SIGKILL) == 0) waitpid(child, nullptr, 0);
+        bool reaped = false;
+        // The whole group: "sh -c" dies at once while the program under it is still cleaning up.
+        for (int i = 0; i < 500; ++i)
+        {
+            reaped = reaped || waitpid(child, nullptr, WNOHANG) == child;
+            if (reaped && kill(-child, 0) != 0) break;
+            napMilliseconds(10);
+        }
+        kill(-child, SIGKILL);
+        if (!reaped) waitpid(child, nullptr, 0);
         child = 0;
     }
 
@@ -92,6 +106,68 @@ namespace
             else napMilliseconds(20);
         }
         return child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+
+    struct Options
+    {
+        std::vector<std::string> directories, excluded, program;
+        std::string extensions = " .c .cmake .rs .go .zig .d .odin .nim .swift ";
+        std::string command;
+    };
+
+    // "key = value" lines; "#" starts a comment line.
+    bool readConfig(Options& options)
+    {
+        std::ifstream file(".hrcpp");
+        if (!file) return false;
+        const auto trim = [](const std::string& text) {
+            const std::size_t first = text.find_first_not_of(" \t\r"), last = text.find_last_not_of(" \t\r");
+            return first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
+        };
+        int number = 0;
+        for (std::string line; std::getline(file, line);)
+        {
+            ++number;
+            line = trim(line);
+            if (line.empty() || line[0] == '#') continue;
+            const std::size_t equals = line.find('=');
+            const std::string key = trim(line.substr(0, equals));
+            const std::string value = equals == std::string::npos ? "" : trim(line.substr(equals + 1));
+            if (!value.empty() && key == "watch") options.directories.push_back(hrcpp::detail::normalize(value));
+            else if (!value.empty() && key == "exclude") options.excluded.push_back(value);
+            else if (!value.empty() && key == "extension") options.extensions += value + " ";
+            else if (!value.empty() && key == "build") options.command = value;
+            else if (!value.empty() && key == "run") options.program = {"/bin/sh", "-c", value};
+            else
+            {
+                std::fprintf(stderr, "[hrcpp] .hrcpp line %d: expected watch, exclude, extension, build or run = value\n",
+                             number);
+                std::exit(2);
+            }
+        }
+        return true;
+    }
+
+    int init()
+    {
+        const auto has = [](const char* path) { return access(path, F_OK) == 0; };
+        if (has(".hrcpp"))
+        {
+            std::fprintf(stderr, "[hrcpp] .hrcpp already exists\n");
+            return 1;
+        }
+        const char* commands =
+            has("Cargo.toml") ? "build = cargo build\nrun = cargo run\n"
+            : has("go.mod")   ? "build = go build -o app .\nrun = ./app\n"
+            : has("build.zig") ? "build = zig build\nrun = zig build run\n"
+            : has("CMakeLists.txt") ? "build = cmake -S . -B build && cmake --build build -j\n"
+                                      "# Set this to your program:\n# run = ./build/your_program\n"
+            : has("Makefile") ? "build = make -j\n# Set this to your program:\n# run = ./your_program\n"
+                              : "build = c++ -std=c++17 *.cpp -o app\nrun = ./app\n";
+        std::ofstream(".hrcpp") << "# Run \"hrcpp\" here, or \"hrcpp -d\" for the background and \"hrcpp stop\".\n"
+                                   "watch = .\n" << commands;
+        std::printf("[hrcpp] wrote .hrcpp, check it before running\n");
+        return 0;
     }
 
     // The daemon holds a lock on its pid file for as long as it lives, so a stale file is harmless.
@@ -147,34 +223,42 @@ namespace
 
 int main(int argc, char** argv)
 {
-    std::vector<std::string> directories, excluded, program;
-    std::string command;
+    Options options;
     bool background = false;
     if (argc == 2 && std::string(argv[1]) == "stop") return stopDaemon();
+    if (argc == 2 && std::string(argv[1]) == "init") return init();
     for (int i = 1; i < argc; ++i)
     {
         const std::string argument = argv[i];
         if (argument == "--")
         {
-            program.assign(argv + i + 1, argv + argc);
+            options.program.assign(argv + i + 1, argv + argc);
             break;
         }
         if (argument == "-d") background = true;
-        else if (i + 1 < argc && argument == "-w") directories.push_back(hrcpp::detail::normalize(argv[++i]));
-        else if (i + 1 < argc && argument == "-x") excluded.push_back(argv[++i]);
-        else if (i + 1 < argc && argument == "-b") command = argv[++i];
+        else if (i + 1 < argc && argument == "-w") options.directories.push_back(hrcpp::detail::normalize(argv[++i]));
+        else if (i + 1 < argc && argument == "-x") options.excluded.push_back(argv[++i]);
+        else if (i + 1 < argc && argument == "-e") options.extensions += std::string(argv[++i]) + " ";
+        else if (i + 1 < argc && argument == "-b") options.command = argv[++i];
         else
         {
             std::fputs(USAGE, argument == "-h" || argument == "--help" ? stdout : stderr);
             return argument == "-h" || argument == "--help" ? 0 : 2;
         }
     }
-    if (command.empty() && program.empty())
+    if (options.command.empty() && options.program.empty() && (!readConfig(options) ||
+        (options.command.empty() && options.program.empty())))
     {
         std::fputs(USAGE, stderr);
         return 2;
     }
-    if (directories.empty()) directories.push_back(".");
+    if (options.directories.empty()) options.directories.push_back(".");
+    for (const std::string& directory : options.directories)
+        if (access(directory.c_str(), R_OK) != 0)
+        {
+            std::fprintf(stderr, "[hrcpp] cannot watch %s\n", directory.c_str());
+            return 2;
+        }
 
     // Before daemonize(), so a "stop" right after start is not lost.
     signal(SIGINT, stop);
@@ -183,17 +267,17 @@ int main(int argc, char** argv)
     if (background) daemonize();
 
     pid_t running = 0;
-    auto built = snapshot(directories, excluded);
+    auto built = snapshot(options.directories, options.excluded, options.extensions);
     bool changed = true;
     while (!stopping)
     {
         if (changed)
         {
             std::fprintf(stderr, "[hrcpp] building\n");
-            if (build(command))
+            if (build(options.command))
             {
                 terminate(running);
-                if (!program.empty() && !stopping) running = start(program);
+                if (!options.program.empty() && !stopping) running = start(options.program);
             }
             else if (!stopping) std::fprintf(stderr, "[hrcpp] build failed, waiting for changes\n");
             changed = false;
@@ -205,10 +289,10 @@ int main(int argc, char** argv)
             running = 0;
             std::fprintf(stderr, "[hrcpp] program exited, waiting for changes\n");
         }
-        auto files = snapshot(directories, excluded);
+        auto files = snapshot(options.directories, options.excluded, options.extensions);
         if (files == built) continue;
         napMilliseconds(200); // let a save finish
-        auto settled = snapshot(directories, excluded);
+        auto settled = snapshot(options.directories, options.excluded, options.extensions);
         if (settled != files) continue;
         built.swap(settled);
         changed = true;
