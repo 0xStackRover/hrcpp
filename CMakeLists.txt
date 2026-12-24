@@ -1,6 +1,6 @@
 # Optional: include/hrcpp.h works on its own.
 cmake_minimum_required(VERSION 3.16)
-project(hrcpp VERSION 0.4.0 LANGUAGES CXX)
+project(hrcpp VERSION 0.5.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "hrcpp supports Linux only")
@@ -32,6 +32,14 @@ if(HRCPP_BUILD_TOOL)
     set_target_properties(hrcpp_cli PROPERTIES OUTPUT_NAME hrcpp)
     target_link_libraries(hrcpp_cli PRIVATE hrcpp::hrcpp)
     install(TARGETS hrcpp_cli)
+
+    # Loaded into a running program. Hidden symbols: it must not clash with the program's own copy.
+    add_library(hrcpp_agent MODULE tools/agent.cpp)
+    target_link_libraries(hrcpp_agent PRIVATE hrcpp::hrcpp)
+    set_target_properties(hrcpp_agent PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    target_link_options(hrcpp_agent PRIVATE -Wl,-Bsymbolic)
+    add_dependencies(hrcpp_cli hrcpp_agent)
+    install(TARGETS hrcpp_agent LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/hrcpp)
 endif()
 
 if(HRCPP_BUILD_TESTS)
@@ -48,6 +56,10 @@ if(HRCPP_BUILD_TESTS)
     target_compile_definitions(reload_test PRIVATE HRCPP_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/include")
     if(HRCPP_BUILD_TOOL)
         add_test(NAME examples_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/examples_test.sh)
+        if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+            add_test(NAME program_test
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/program_test.sh $<TARGET_FILE:hrcpp_cli>)
+        endif()
         add_test(NAME cli_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/cli_test.sh $<TARGET_FILE:hrcpp_cli>)
     endif()
 endif()
