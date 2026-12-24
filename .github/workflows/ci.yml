@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    runs-on: ubuntu-latest
+    env:
+      CXX: ${{ matrix.compiler }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test with every C++ standard
+        run: |
+          for std in 11 14 17 20 23; do
+            echo "::group::C++$std"
+            cmake -S . -B build$std -DCMAKE_CXX_STANDARD=$std -DCMAKE_CXX_STANDARD_REQUIRED=ON
+            cmake --build build$std
+            ctest --test-dir build$std --output-on-failure
+            echo "::endgroup::"
+          done
