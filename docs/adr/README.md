@@ -11,3 +11,5 @@ number; do not rewrite an accepted one, supersede it.
 - [0006. Poll file times and sizes](0006-polling.md)
 - [0007. No continuous integration service](0007-no-ci.md)
 - [0008. Patch a running program from the build tool's object files](0008-patch-from-object-files.md)
+- [0009. One engine for the command and the library](0009-one-engine-two-entry-points.md)
+- [0010. Log to stderr, one line per event](0010-log-to-stderr.md)

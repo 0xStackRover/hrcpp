@@ -10,4 +10,13 @@ Rules:
 
 ## Working on hrcpp
 
-Follow `docs/CONVENTIONS.md`; build and test as in `CONTRIBUTING.md`. There is no CI, and none should be added (`docs/adr/0007-no-ci.md`).
+Follow `docs/CONVENTIONS.md`; build and test as in `CONTRIBUTING.md`. Read the
+decision record before changing what it decided (`docs/adr/`).
+
+- hrcpp watches and patches; the user's tool builds. Do not add build logic (0005, 0008).
+- The command and the library behave the same: put behaviour in `hrcpp.h` (0009).
+- Stay thin: one header, C++11, no dependencies (0001).
+- While threads are paused, allocate nothing and take no lock: a paused thread may hold it.
+- Log through `detail::note`; no log files of our own (0010).
+- There is no CI, and none should be added (0007).
+- A new decision gets a new record; accepted ones are superseded, not rewritten.

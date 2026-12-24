@@ -1,19 +1,27 @@
 # Architecture
 
-hrcpp does not interpret anything. It runs a compiler while your program runs,
-and loads the result.
+hrcpp is one product with two entry points. Your compiler or build tool builds;
+hrcpp loads what changed into the running program.
 
-## Two products, one header
+```mermaid
+flowchart TB
+    edit([You save a file]) --> tool[Your build tool rebuilds the changed .o files]
+    cmd[hrcpp command<br/>preloads libhrcpp_agent.so] --> engine
+    lib[Your program<br/>includes hrcpp.h] --> engine
+    tool --> engine[hrcpp.h engine<br/>link changed .o files into a patch]
+    engine --> pause[Pause other threads]
+    pause --> jump[Write jumps from old functions to new]
+    jump --> run([Same process, same globals])
+    engine -- error --> keep([Old code keeps running])
+```
 
 | | `hrcpp` command (`tools/hrcpp.cpp`) | `HotReloader` (`include/hrcpp.h`) |
 |---|---|---|
-| Does | rebuilds and restarts a program | swaps code inside a running program |
-| Language | any with a build command | C++ host; module with C functions |
-| State | lost on restart | kept in the host |
+| With object files | patches the running program | patches its own program |
+| Without | rebuilds and restarts it (any language) | swaps a module it compiles |
+| Who picks the moment | hrcpp, when the build ends | you, at `update()` |
 
-The command uses only the file and process helpers of the header.
-
-## A reload
+## Reloading a module
 
 ```mermaid
 flowchart LR
@@ -39,12 +47,13 @@ The code is in this order:
 |---|---|
 | `detail`: files | `list`, `removeTree`, `stampOf`, `hasExtension`, `isBuildTree` |
 | `detail`: processes | `execute`, `invoke`, `parseDependencies` |
-| `detail`: patching (x86-64) | `readSymbols`, `redirect`, `restore` |
+| `detail`: patching (x86-64) | `readSymbols`, `planRedirect`, `pauseThreads`, `commit`, `restore` |
+| `detail`: shared by both entry points | `readConfig`, `note` |
 | Settings | `add…`, `set…`, `onReload` |
 | Watching | `scan`, `startScan`, `update`, `build` |
 | Building | `startBuild`, `compileAndLink`, `compileObject`, `link` |
 | Loading | `load`, `swapModule`, `unload` |
-| Patching | `applyPatch` |
+| Patching | `attach`, `updateProgram`, `startProgramPatch`, `applyPatch` |
 
 ## Threads
 
