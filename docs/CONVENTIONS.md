@@ -8,7 +8,8 @@
 3. **Never crash the host** for a user's mistake: report it through `error()`
    and keep the old code. Only the constructor throws.
 4. **No shell** to run the compiler. A shell is used only for a command the user
-   wrote (`setBuildCommand`, `.hrcpp`).
+   wrote (`setBuildCommand`, `.hrcpp`), and to record an exit status when the
+   host takes it away (`execute`, which passes the words as arguments).
 5. **Never load a file another user could have written**: build output stays in
    a `mkdtemp` directory.
 6. No warnings with `-Wall -Wextra -Wpedantic -Wshadow`.

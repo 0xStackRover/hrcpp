@@ -89,11 +89,50 @@ static void processes()
     CHECK(ran && alarms > 0);
 }
 
+// Servers often ignore SIGCHLD, or reap every child in a handler.
+static void reapAll(int)
+{
+    const int saved = errno; // a handler must not change what the interrupted code sees
+    while (waitpid(-1, nullptr, WNOHANG) > 0)
+    {
+    }
+    errno = saved;
+}
+
+static void lostExitStatus()
+{
+    const test::Directory dir("hrcpp unit dir");
+    for (void (*handler)(int) : {SIG_IGN, &reapAll})
+    {
+        const auto previous = signal(SIGCHLD, handler);
+        CHECK(detail::execute({"/bin/sh", "-c", "echo 'a b'"}, dir.path("log")));
+        CHECK(detail::readFile(dir.path("log")) == "a b\n");
+        CHECK(!detail::execute({"/bin/sh", "-c", "exit 3"}, dir.path("log")));
+        CHECK(!detail::execute({"hrcpp-no-such-program"}, dir.path("log")));
+        CHECK(detail::execute({"printf", "%s", "$HOME; x"}, dir.path("log")));
+        CHECK(detail::readFile(dir.path("log")) == "$HOME; x"); // not interpreted by the shell
+        // The compiler waits for its own children, which an inherited SIG_IGN would break.
+        dir.write("a.cpp", "int answer() { return 1; }\n");
+        CHECK(detail::execute({"c++", "-shared", "-fPIC", "-o", dir.path("a.so"), dir.path("a.cpp")}, dir.path("log")));
+        signal(SIGCHLD, previous);
+    }
+}
+
+static void delays()
+{
+    using std::chrono::milliseconds;
+    CHECK(detail::scanDelay(milliseconds(1), milliseconds(100)) == milliseconds(100));
+    CHECK(detail::scanDelay(milliseconds(50), milliseconds(100)) == milliseconds(500));
+    CHECK(detail::scanDelay(milliseconds(900), milliseconds(100)) == milliseconds(2000));
+}
+
 int main()
 {
     paths();
     compilerText();
     files();
     processes();
+    lostExitStatus();
+    delays();
     std::puts("OK");
 }

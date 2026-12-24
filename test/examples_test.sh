@@ -60,7 +60,7 @@ echo "ok cmake"
 cd "$repo"
 tar -czf "$dir/hrcpp.tar.gz" --transform 's,^\.,hrcpp-master,' --exclude=./.git --exclude='./build*' .
 cd "$dir"
-HRCPP_URL="file://$dir/hrcpp.tar.gz" sh -s -- "$dir/prefix" < "$repo/install.sh" > /dev/null
+CXX="env c++" HRCPP_URL="file://$dir/hrcpp.tar.gz" sh -s -- "$dir/prefix" < "$repo/install.sh" > /dev/null
 PKG_CONFIG_PATH="$dir/prefix/share/pkgconfig" sh -c \
     'c++ -std=c++11 examples/library/main.cpp $(pkg-config --cflags --libs hrcpp) -o pc_host'
 mkdir consumer

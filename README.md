@@ -13,6 +13,8 @@ restarting by hand.
 Windows are not supported; see [platform status](docs/PLATFORMS.md). A
 development tool, not for shipping to your users.
 
+New here? Read the [user guide](docs/GUIDE.md).
+
 ## Install
 
 ```bash
@@ -229,6 +231,7 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
 
 | | |
 |---|---|
+| [User guide](docs/GUIDE.md) | getting started, engine setup, reference, troubleshooting |
 | [Examples](examples/README.md) | one for each way of using hrcpp |
 | [Platform status](docs/PLATFORMS.md) | what is tested, what is not supported |
 | [Architecture](docs/ARCHITECTURE.md) | how a reload works |

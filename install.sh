@@ -25,7 +25,8 @@ main() {
     esac
 
     echo "building hrcpp with $cxx"
-    "$cxx" -std=c++11 -O2 -pthread -I"$source/include" "$source/tools/hrcpp.cpp" -o "$work/hrcpp" -ldl
+    # Unquoted: CXX may hold a launcher, e.g. "ccache g++".
+    $cxx -std=c++11 -O2 -pthread -I"$source/include" "$source/tools/hrcpp.cpp" -o "$work/hrcpp" -ldl
 
     version=$(sed -n 's/^project(hrcpp VERSION \([0-9.]*\).*/\1/p' "$source/CMakeLists.txt")
     sed -e 's|@CMAKE_INSTALL_INCLUDEDIR@|include|' -e "s|@PROJECT_VERSION@|$version|" \

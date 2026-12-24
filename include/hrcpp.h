@@ -117,6 +117,11 @@ namespace hrcpp
       private:
         using Snapshot = std::map<std::string, detail::Stamp>; // by path
 
+        struct ScanResult
+        {
+            Snapshot files;
+            std::chrono::steady_clock::duration took;
+        };
         struct SourceDirectory
         {
             std::string path;
@@ -224,7 +229,7 @@ namespace hrcpp
         Snapshot m_Built; // the files of the last build
         Snapshot m_Seen;  // the files of the last scan
         std::chrono::steady_clock::time_point m_NextScan;
-        std::future<Snapshot> m_Scan;
+        std::future<ScanResult> m_Scan;
         Cache m_Cache;
         std::future<BuildResult> m_Pending;
     };
@@ -250,6 +255,7 @@ namespace hrcpp
 #include <elf.h>
 #include <fcntl.h>
 #include <link.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -431,9 +437,20 @@ namespace hrcpp
             return paths;
         }
 
-        // Runs a program with its output in log, and waits for it.
+        // Runs a program with its output in log, and waits for it. A host that ignores SIGCHLD, or
+        // reaps every child itself, takes the exit status away: then a shell writes it to a file.
         inline bool execute(std::vector<std::string> words, const std::string& log)
         {
+            struct sigaction current;
+            const bool statusMayBeLost = sigaction(SIGCHLD, nullptr, &current) != 0 ||
+                                         (current.sa_flags & SA_NOCLDWAIT) || current.sa_handler != SIG_DFL;
+            const std::string statusFile = log + ".status";
+            if (statusMayBeLost)
+            {
+                std::remove(statusFile.c_str());
+                // The words are passed as arguments, so the shell does not interpret them.
+                words.insert(words.begin(), {"/bin/sh", "-c", "\"$@\"; echo $? > \"$0\"", statusFile});
+            }
             std::vector<char*> argv;
             for (std::string& word : words)
                 argv.push_back(&word[0]);
@@ -443,8 +460,17 @@ namespace hrcpp
             posix_spawn_file_actions_init(&actions);
             posix_spawn_file_actions_addopen(&actions, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
             posix_spawn_file_actions_adddup2(&actions, 1, 2);
+            // An ignored signal is inherited, and compilers need to wait for their own children.
+            sigset_t defaults;
+            sigemptyset(&defaults);
+            sigaddset(&defaults, SIGCHLD);
+            posix_spawnattr_t attributes;
+            posix_spawnattr_init(&attributes);
+            posix_spawnattr_setsigdefault(&attributes, &defaults);
+            posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
             pid_t child = 0;
-            const int error = posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ);
+            const int error = posix_spawnp(&child, argv[0], &actions, &attributes, argv.data(), environ);
+            posix_spawnattr_destroy(&attributes);
             posix_spawn_file_actions_destroy(&actions);
             if (error != 0)
             {
@@ -452,9 +478,14 @@ namespace hrcpp
                 return false;
             }
             int status = 0;
-            while (waitpid(child, &status, 0) != child)
-                if (errno != EINTR) return false; // the host's own signals must not fail a build
-            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            pid_t waited;
+            do
+                waited = waitpid(child, &status, 0);
+            while (waited != child && errno == EINTR); // the host's own signals must not fail a build
+            if (!statusMayBeLost) return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            const bool succeeded = readFile(statusFile) == "0\n";
+            std::remove(statusFile.c_str());
+            return succeeded;
         }
 
 #ifdef __x86_64__
@@ -562,6 +593,15 @@ namespace hrcpp
             return execute(compiler, log);
         }
 
+        // How long to wait before looking at the files again. Ten times as long as looking took, so
+        // that a big tree does not keep a core busy, but never more than two seconds.
+        inline std::chrono::steady_clock::duration scanDelay(std::chrono::steady_clock::duration took,
+                                                             std::chrono::milliseconds least)
+        {
+            const std::chrono::steady_clock::duration wanted = took * 10, most = std::chrono::seconds(2);
+            return std::max<std::chrono::steady_clock::duration>(least, std::min(wanted, most));
+        }
+
         // Modules are built with the host's C++ standard, so shared types keep one layout.
         inline const char* standardFlag()
         {
@@ -656,7 +696,8 @@ namespace hrcpp
 
     // ---- Watching -----------------------------------------------------------------------------
 
-    // shortcut: polls every file's time and size; use inotify if scanning costs too much CPU.
+    // shortcut: polls every file's time and size, less often for big trees; use inotify if saves are
+    // noticed too slowly.
     HotReloader::Snapshot HotReloader::scan(const std::vector<SourceDirectory>& sources,
                                             const std::vector<std::string>& includes, const std::string& extensions)
     {
@@ -699,8 +740,11 @@ namespace hrcpp
         const std::vector<SourceDirectory> sources = m_SourceDirectories;
         const std::vector<std::string> includes = m_IncludeDirectories;
         const std::string extensions = m_Extensions;
-        m_Scan = std::async(std::launch::async,
-                            [sources, includes, extensions]() { return scan(sources, includes, extensions); });
+        m_Scan = std::async(std::launch::async, [sources, includes, extensions]() -> ScanResult {
+            const auto start = std::chrono::steady_clock::now();
+            Snapshot files = scan(sources, includes, extensions);
+            return {std::move(files), std::chrono::steady_clock::now() - start};
+        });
     }
 
     bool HotReloader::update()
@@ -719,8 +763,9 @@ namespace hrcpp
         }
         if (m_Scan.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
 
-        Snapshot files = m_Scan.get();
-        m_NextScan = now + std::chrono::milliseconds(100);
+        ScanResult result = m_Scan.get();
+        Snapshot files = std::move(result.files);
+        m_NextScan = now + detail::scanDelay(result.took, std::chrono::milliseconds(100));
         // Build only once two scans agree, so a half-saved file is not compiled.
         const bool stable = files == m_Seen;
         m_Seen = std::move(files);
@@ -772,10 +817,8 @@ namespace hrcpp
     {
         std::ostringstream flags;
         flags << detail::standardFlag() << "\n-g -fPIC\n";
-#ifndef __clang__
         // Without this GCC pins the library in memory and keeps the old inline statics.
         if (m_Compiler.find("clang") == std::string::npos) flags << "-fno-gnu-unique\n";
-#endif
         flags << detail::quote("-DHR_EXPORT=extern \"C\" __attribute__((visibility(\"default\")))") << '\n';
         for (const std::string& directory : m_IncludeDirectories)
             flags << "-I" << detail::quote(directory) << '\n';
