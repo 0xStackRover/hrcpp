@@ -76,6 +76,27 @@ int main()
         CHECK(reloader.build());
         CHECK(reloader.error().empty() && reloader.function<int()>("extra")() == 7);
         CHECK(reloader.symbol("missing") == nullptr);
+
+        // Only what changed is recompiled, however many files the module has.
+        for (int i = 0; i < 40; ++i)
+            write(root + "/src/part" + std::to_string(i) + ".cpp",
+                  "HR_EXPORT int part" + std::to_string(i) + "() { return 1; }\n");
+        CHECK(reloader.build() && reloader.compiledFiles() == 40);
+        CHECK(reloader.build() && reloader.compiledFiles() == 0);
+        write(root + "/src/part7.cpp", "HR_EXPORT int part7() { return 700; }\n");
+        CHECK(reloader.build() && reloader.compiledFiles() == 1);
+        CHECK(reloader.function<int()>("part7")() == 700);
+        write(root + "/include/step.h", "#define STEP 100\n"); // only game.cpp includes it
+        CHECK(reloader.build() && reloader.compiledFiles() == 1);
+        std::remove((root + "/src/part7.cpp").c_str());
+        CHECK(reloader.build() && reloader.symbol("part7") == nullptr);
+
+        // Link options reach the link step.
+        reloader.addLinkOption("-lhrcpp_no_such_library");
+        CHECK(!reloader.build() && reloader.error().find("hrcpp_no_such_library") != std::string::npos);
+        reloader.removeLinkOption("-lhrcpp_no_such_library");
+        reloader.setCompiler("hrcpp-no-such-compiler");
+        CHECK(!reloader.build() && reloader.error().find("cannot run") != std::string::npos);
     }
 
     hrcpp::detail::removeTree(root);

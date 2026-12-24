@@ -1,7 +1,29 @@
 # hrcpp
 
-Hot reload C++ code at runtime, for game engines or any other C++ program.
-One header, C++11 and later, Linux. Needs GCC or Clang on the machine.
+Live reload for C++. Save a file and see the change, without restarting by hand.
+
+- **`hrcpp` command**: like nodemon or air. Watches your sources, runs your
+  build (CMake, Make, anything) and restarts your program. No code changes.
+- **`hrcpp.h` library**: swaps new code into the running program, keeping its
+  state. For game engines, servers, simulations and other long-running apps.
+  One header, incremental parallel builds.
+
+Linux, C++11 and later, GCC or Clang. A development tool, not for shipping to users.
+
+## The command
+
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build
+    sudo cmake --install build
+
+In your project:
+
+    hrcpp -w src -w include -b "cmake --build build -j" -- ./build/app --port 8080
+
+It rebuilds on any change to C, C++ or CMake files and Makefiles. If the build
+fails, the old program keeps running. Hidden directories and CMake build trees
+are not watched; skip others with `-x NAME`. The program's standard input is
+closed.
 
 ## Use it
 
@@ -34,9 +56,22 @@ Older toolchains may need `-pthread -ldl`. Or use CMake, with either
 
 ```cmake
 add_subdirectory(hrcpp)            # a copy of this repository
-# or: find_package(hrcpp 0.1 REQUIRED)   # after `cmake --install build`
+# or: find_package(hrcpp 0.2 REQUIRED)   # after `cmake --install build`
 target_link_libraries(your_app PRIVATE hrcpp::hrcpp)
 ```
+
+## Large codebases
+
+- Only changed files, and files that include a changed header, are recompiled,
+  `setJobs` at a time (default: one per core). Watching and compiling happen off
+  your thread.
+- The first build of each run compiles everything. `setCompiler("ccache g++")`
+  makes that fast.
+- Watch only the code you are editing. Build the rest as usual and give it to
+  the module with `addLinkOption` (`-Lbuild`, `-lengine`). Use a shared library
+  if the host uses it too, or each gets its own copy of its globals.
+- Every source in the watched directories is linked into one module, so keep
+  `main()` and tests elsewhere.
 
 ## Compiler and C++ version
 
@@ -62,11 +97,12 @@ Run `build/hrcpp_example`, then edit `example/game/game.cpp`.
   save or recreate them; the old code is still loaded while it runs.
 - Stop any thread the module started before it is replaced (in `onReload`).
 - Changing the layout of a struct shared with the host needs a host restart.
-- A module that needs a library gets it through `addCompileOption`. To call
+- A module that needs a library gets it through `addLinkOption`. To call
   back into the host, pass it function pointers.
 - A crash inside a module still crashes the host.
-- The machine running the program needs the C++ compiler, so this is a
-  development tool, not something to ship.
+- The machine running the program needs the C++ compiler.
+- Use one `HotReloader` from one thread. A killed program leaves its build
+  folder, `hrcpp-*`, in `$TMPDIR` or `/tmp`.
 
 ## Code graph
 
