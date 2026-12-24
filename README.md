@@ -56,9 +56,34 @@ Older toolchains may need `-pthread -ldl`. Or use CMake, with either
 
 ```cmake
 add_subdirectory(hrcpp)            # a copy of this repository
-# or: find_package(hrcpp 0.2 REQUIRED)   # after `cmake --install build`
+# or: find_package(hrcpp 0.3 REQUIRED)   # after `cmake --install build`
 target_link_libraries(your_app PRIVATE hrcpp::hrcpp)
 ```
+
+## Function patching
+
+By default a reload swaps the whole module, so its globals reset. With patching,
+only the recompiled files are linked and the old functions are redirected to
+them (x86-64 only):
+
+```cpp
+reloader.setPatching(true);   // before the first build()
+reloader.build();
+auto* tick = reloader.function<void()>("tick"); // stays valid across patches
+```
+
+- Non-static globals keep their values. A changed initial value shows only
+  after `build()`, which reloads and resets everything.
+- `static` variables, those in functions or anonymous namespaces included,
+  reset when their file is recompiled.
+- Constructors of the globals in a recompiled file run again. The values are
+  restored, but side effects repeat and what they allocate leaks.
+- A global or vtable that changes size is refused: call `build()`. A changed
+  layout of **heap** objects is **not** detected and corrupts them, so call
+  `build()` after changing a class's members.
+- No other thread may be running module code during `update()`.
+- Module functions are built with `-fno-inline`, so they run slower. In files
+  that share a name, stored pointers to `static` functions keep the old code.
 
 ## Large codebases
 
@@ -109,6 +134,11 @@ flowchart LR
 
 ## Architecture
 
+The diagram above is the default module swap. With patching, the link step takes
+only recompiled files, and after `dlopen` a jump is written over each old
+function. Symbols are read from the library's ELF symbol table. The jumps are
+removed again before anything is unloaded.
+
 ```
 include/hrcpp.h        the whole library: HotReloader
 tools/hrcpp.cpp        the hrcpp command
@@ -140,8 +170,8 @@ build command with `sh -c`, and restarts your program in its own process group.
 
 ## Rules
 
-- **Keep state in the host.** Module globals reset on every reload.
-- **Do not keep pointers into a module.** Function pointers, vtables, string
+- **Keep state in the host.** Module globals reset on every module swap.
+- Without patching, **do not keep pointers into a module.** Function pointers, vtables, string
   literals and `std::function`s die when it is unloaded. Use `onReload` to
   save or recreate them; the old code is still loaded while it runs.
 - Stop any thread the module started before it is replaced (in `onReload`).
