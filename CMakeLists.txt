@@ -66,3 +66,5 @@ write_basic_package_version_file(hrcppConfigVersion.cmake
     COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT)
 install(FILES cmake/hrcppConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/hrcppConfigVersion.cmake
     DESTINATION ${HRCPP_CMAKE_DIR})
+configure_file(cmake/hrcpp.pc.in hrcpp.pc @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hrcpp.pc DESTINATION ${CMAKE_INSTALL_DATADIR}/pkgconfig)

@@ -10,20 +10,79 @@ Live reload for C++. Save a file and see the change, without restarting by hand.
 
 Linux, C++11 and later, GCC or Clang. A development tool, not for shipping to users.
 
-## The command
+## Install
 
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-    cmake --build build
-    sudo cmake --install build
+Needs CMake 3.16+ and GCC or Clang.
+
+```bash
+git clone https://github.com/0xStackRover/hrcpp
+./hrcpp/install.sh                        # into ~/.local
+sudo ./hrcpp/install.sh /usr/local        # or for everyone
+```
+
+This installs the `hrcpp` command, `hrcpp.h`, and the files CMake and
+`pkg-config` look for. To remove it, delete those from the prefix.
+
+## The command
 
 In your project:
 
-    hrcpp -w src -w include -b "cmake --build build -j" -- ./build/app --port 8080
+```bash
+hrcpp -w src -w include -b "cmake --build build -j" -- ./build/app --port 8080
+```
 
 It rebuilds on any change to C, C++ or CMake files and Makefiles. If the build
 fails, the old program keeps running. Hidden directories and CMake build trees
 are not watched; skip others with `-x NAME`. The program's standard input is
 closed.
+
+### As a daemon
+
+```bash
+hrcpp -d -w src -b "make app" -- ./app    # returns at once
+tail -f .hrcpp.log                        # build and program output
+hrcpp stop                                # stops the program too
+```
+
+There is one daemon per directory: run `stop` where you started it. It does not
+start again after a reboot.
+
+## In your build scripts
+
+The command works with any build system. Add a `watch` target and everyone on
+the project gets it.
+
+CMake (`cmake --build build --target watch`):
+
+```cmake
+find_program(HRCPP hrcpp)
+if(HRCPP)
+    add_custom_target(watch
+        COMMAND ${HRCPP} -w ${CMAKE_SOURCE_DIR}/src
+                -b "${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target app"
+                -- $<TARGET_FILE:app>
+        USES_TERMINAL VERBATIM)
+endif()
+```
+
+Make (`make watch`):
+
+```make
+watch:
+	hrcpp -w src -b "$(MAKE) app" -- ./app
+```
+
+Premake (`premake5 watch`):
+
+```lua
+newaction {
+    trigger = "watch",
+    description = "Rebuild and restart on change",
+    execute = function()
+        os.execute('hrcpp -w src -b "premake5 gmake2 && make" -- ./bin/Debug/app')
+    end
+}
+```
 
 ## Use it
 
@@ -52,7 +111,8 @@ HR_EXPORT void tick(State* state) { /* ... */ }
 
 (Include `hrcpp.h` there too if your editor complains about `HR_EXPORT`.)
 
-Older toolchains may need `-pthread -ldl`. Or use CMake, with either
+With other build systems, `pkg-config --cflags --libs hrcpp` gives the flags
+for an installed copy. With CMake, use either
 
 ```cmake
 add_subdirectory(hrcpp)            # a copy of this repository

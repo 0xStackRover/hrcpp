@@ -3,6 +3,7 @@
 #include "hrcpp.h"
 
 #include <signal.h>
+#include <sys/file.h>
 
 namespace
 {
@@ -10,7 +11,10 @@ namespace
     void stop(int) { stopping = 1; }
 
     const char* const USAGE =
-        "usage: hrcpp [-w DIR]... [-x NAME]... [-b BUILD_COMMAND] [-- PROGRAM ARGS...]\n"
+        "usage: hrcpp [-d] [-w DIR]... [-x NAME]... [-b BUILD_COMMAND] [-- PROGRAM ARGS...]\n"
+        "       hrcpp stop\n"
+        "  -d       run as a daemon: output goes to .hrcpp.log, one per directory\n"
+        "  stop     stop the daemon started in this directory\n"
         "  -w DIR   watch this directory (default: .)\n"
         "  -x NAME  skip directories or files with this name\n"
         "  -b CMD   shell command to run after a change\n"
@@ -89,12 +93,64 @@ namespace
         }
         return child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     }
+
+    // The daemon holds a lock on its pid file for as long as it lives, so a stale file is harmless.
+    const char* const PID_FILE = ".hrcpp.pid";
+
+    int stopDaemon()
+    {
+        const int file = open(PID_FILE, O_RDONLY | O_CLOEXEC);
+        if (file < 0 || flock(file, LOCK_EX | LOCK_NB) == 0)
+        {
+            std::fprintf(stderr, "[hrcpp] no daemon is running in this directory\n");
+            return 1;
+        }
+        char text[32] = {};
+        const pid_t daemon = read(file, text, sizeof text - 1) > 0 ? static_cast<pid_t>(std::atol(text)) : 0;
+        if (daemon <= 0 || kill(daemon, SIGTERM) != 0)
+        {
+            std::fprintf(stderr, "[hrcpp] cannot signal the daemon, try again\n");
+            return 1;
+        }
+        flock(file, LOCK_EX); // returns once it has exited
+        unlink(PID_FILE);
+        return 0;
+    }
+
+    // Returns only in the detached child; the caller's process exits here.
+    void daemonize()
+    {
+        const int file = open(PID_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        const int log = open(".hrcpp.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (file < 0 || log < 0 || flock(file, LOCK_EX | LOCK_NB) != 0)
+        {
+            std::fprintf(stderr, "[hrcpp] cannot start: a daemon already runs here, or the directory is read-only\n");
+            std::exit(1);
+        }
+        const pid_t child = fork();
+        if (child < 0) std::exit(1);
+        if (child > 0)
+        {
+            // Written by the parent, so "stop" works as soon as this command returns.
+            const std::string text = std::to_string(child) + "\n";
+            if (ftruncate(file, 0) != 0 || write(file, text.data(), text.size()) < 0) kill(child, SIGTERM);
+            std::printf("[hrcpp] running in the background (pid %d), log: .hrcpp.log\n", static_cast<int>(child));
+            std::exit(0);
+        }
+        setsid();
+        const int nothing = open("/dev/null", O_RDONLY);
+        dup2(nothing, 0);
+        dup2(log, 1);
+        dup2(log, 2);
+    }
 }
 
 int main(int argc, char** argv)
 {
     std::vector<std::string> directories, excluded, program;
     std::string command;
+    bool background = false;
+    if (argc == 2 && std::string(argv[1]) == "stop") return stopDaemon();
     for (int i = 1; i < argc; ++i)
     {
         const std::string argument = argv[i];
@@ -103,7 +159,8 @@ int main(int argc, char** argv)
             program.assign(argv + i + 1, argv + argc);
             break;
         }
-        if (i + 1 < argc && argument == "-w") directories.push_back(hrcpp::detail::normalize(argv[++i]));
+        if (argument == "-d") background = true;
+        else if (i + 1 < argc && argument == "-w") directories.push_back(hrcpp::detail::normalize(argv[++i]));
         else if (i + 1 < argc && argument == "-x") excluded.push_back(argv[++i]);
         else if (i + 1 < argc && argument == "-b") command = argv[++i];
         else
@@ -119,9 +176,11 @@ int main(int argc, char** argv)
     }
     if (directories.empty()) directories.push_back(".");
 
+    // Before daemonize(), so a "stop" right after start is not lost.
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
     signal(SIGHUP, stop);
+    if (background) daemonize();
 
     pid_t running = 0;
     auto built = snapshot(directories, excluded);
