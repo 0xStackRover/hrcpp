@@ -80,6 +80,21 @@ printf 'biuld = make\n' > .hrcpp
 refused "line 1"
 cd ..
 
+# links that came with a project are never written through
+mkdir links && cd links
+echo precious > ../victim
+ln -s ../victim .hrcpp.pid
+refused "symbolic link" -d -b true
+rm .hrcpp.pid
+ln -sf ../victim .hrcpp.log # the refused start above left a plain one
+refused "symbolic link" -d -b true
+rm .hrcpp.log
+ln -s ../missing .hrcpp
+refused "already exists" init
+cd ..
+[ "$(cat victim)" = precious ] || { echo "FAILED: wrote through a link"; exit 1; }
+[ ! -e missing ] || { echo "FAILED: init followed a link"; exit 1; }
+
 # .hrcpp with Windows line endings and comments; -e without a dot; excluded and build-tree files ignored
 mkdir opts opts/skip opts/out && cd opts
 printf '# comment\r\n\r\nexclude = skip\r\nextension = txt\r\nbuild = echo built >> ../runs\r\n' > .hrcpp

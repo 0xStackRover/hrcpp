@@ -178,7 +178,8 @@ namespace
     int init()
     {
         const auto has = [](const char* path) { return access(path, F_OK) == 0; };
-        if (has(".hrcpp"))
+        struct stat existing;
+        if (lstat(".hrcpp", &existing) == 0) // a dangling link too: writing would follow it
         {
             std::fprintf(stderr, "[hrcpp] .hrcpp already exists\n");
             return 1;
@@ -205,7 +206,7 @@ namespace
 
     int stopDaemon()
     {
-        const int file = open(PID_FILE, O_RDONLY | O_CLOEXEC);
+        const int file = open(PID_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (file < 0 || flock(file, LOCK_EX | LOCK_NB) == 0)
         {
             std::fprintf(stderr, "[hrcpp] no daemon is running in this directory\n");
@@ -226,11 +227,12 @@ namespace
     // Returns only in the detached child; the caller's process exits here.
     void daemonize()
     {
-        const int file = open(PID_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        const int log = open(".hrcpp.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        const int file = open(PID_FILE, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        const int log = open(".hrcpp.log", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (file < 0 || log < 0 || flock(file, LOCK_EX | LOCK_NB) != 0)
         {
-            std::fprintf(stderr, "[hrcpp] cannot start: a daemon already runs here, or the directory is read-only\n");
+            std::fprintf(stderr, "[hrcpp] cannot start: a daemon already runs here, the directory is read-only, "
+                                 "or .hrcpp.pid or .hrcpp.log is a symbolic link\n");
             std::exit(1);
         }
         const pid_t child = fork();
@@ -290,6 +292,7 @@ namespace
         pid_t running = 0;
         Snapshot built = snapshot(options);
         bool changed = true;
+        std::chrono::steady_clock::duration scanTook{};
         while (!stopping)
         {
             if (changed)
@@ -304,14 +307,17 @@ namespace
                     std::fprintf(stderr, "[hrcpp] build failed, waiting for changes\n");
                 changed = false;
             }
-            napMilliseconds(200);
+            const auto wait = hrcpp::detail::scanDelay(scanTook, std::chrono::milliseconds(200));
+            napMilliseconds(static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()));
             if (running && waitpid(running, nullptr, WNOHANG) == running)
             {
                 kill(-running, SIGKILL); // leftovers in its group
                 running = 0;
                 std::fprintf(stderr, "[hrcpp] program exited, waiting for changes\n");
             }
+            const auto start = std::chrono::steady_clock::now();
             const Snapshot files = snapshot(options);
+            scanTook = std::chrono::steady_clock::now() - start;
             if (files == built) continue;
             napMilliseconds(200); // let a save finish
             if (snapshot(options) != files) continue;

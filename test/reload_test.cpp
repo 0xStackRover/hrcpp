@@ -86,6 +86,24 @@ int main()
         CHECK(!reloader.build() && reloader.error().find("cannot run") != std::string::npos);
     }
 
+    // Another compiler than the one that built this program: old inline statics must not survive.
+    for (const char* compiler : {"g++", "clang++"})
+    {
+        if (!hrcpp::detail::execute({compiler, "--version"}, root + "/version")) continue;
+        const std::string source = root + "/other/m.cpp";
+        const auto code = [](const std::string& value) {
+            return "inline int& v() { static int x = " + value + "; return x; }\nHR_EXPORT int get() { return v(); }\n";
+        };
+        mkdir((root + "/other").c_str(), 0700);
+        write(source, code("1"));
+        hrcpp::HotReloader reloader;
+        reloader.addSourceDirectory(root + "/other");
+        reloader.setCompiler(compiler);
+        CHECK(reloader.build() && reloader.function<int()>("get")() == 1);
+        write(source, code("22"));
+        CHECK(reloader.build() && reloader.function<int()>("get")() == 22);
+    }
+
     hrcpp::detail::removeTree(root);
     std::puts("OK");
 }
