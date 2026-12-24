@@ -134,7 +134,16 @@ printf 'watch = src\nwatch = engine\nobjects = .\nbuild = make\nrun = ./app\n' >
 make -s
 start "$hrcpp"
 edit_and_check
-stop
+grep -qE '^\[hrcpp [0-9:]{8}\.[0-9]{3}\] changed .*game\.cpp' out.log || { echo "FAILED: no timestamped log"; exit 1; }
+grep -q 'error: build failed' out.log
+# Ctrl+C detaches: the program keeps running. (The shell ignores SIGINT for background jobs.)
+pid=$(awk '/^pid/ {print $2; exit}' out.log)
+kill -INT "$group"
+wait "$group" || true
+group=
+wait_for detached
+kill -0 "$pid" || { echo "FAILED: detach stopped the program"; exit 1; }
+kill "$pid"
 echo "ok command"
 
 # 2. your build tool runs by itself; hrcpp only watches its object files

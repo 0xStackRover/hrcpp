@@ -30,8 +30,8 @@ namespace
         bool patchable = false;
         for (const hrcpp::detail::Module& module : modules)
             for (const hrcpp::detail::Symbol& symbol : hrcpp::detail::readSymbols(module.path))
-                patchable = patchable || (symbol.function &&
-                                          hrcpp::detail::hasRoomForJump(module.base + symbol.value, symbol.size));
+                patchable = patchable ||
+                            (symbol.function && hrcpp::detail::hasRoomForJump(module.base + symbol.value, symbol.size));
         if (!patchable) return;
 
         // Never destroyed: the program may still be running patched code when it exits.
@@ -39,6 +39,8 @@ namespace
         std::istringstream list(objects);
         for (std::string directory; std::getline(list, directory);)
             reloader->patchProgram(directory);
+        // Attach before main() runs: a build finishing later must count as a change.
+        reloader->build();
         std::thread(run, reloader).detach();
     }
 } // namespace

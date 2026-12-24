@@ -155,8 +155,8 @@ namespace hrcpp
             std::string library; // empty: nothing to load
             std::string log;
             int compiled;
-            bool patch;     // the library holds only the recompiled files
-            bool patchable; // built so that a later patch can be applied to it
+            bool patch;       // the library holds only the recompiled files
+            bool patchable;   // built so that a later patch can be applied to it
             Snapshot objects; // patchProgram: the object files this covers
         };
         struct Object
@@ -260,11 +260,12 @@ namespace hrcpp
 
         // patchProgram
         bool m_Attached = false;
-        std::string m_Trigger;        // set by the hrcpp command, which then does the building
-        detail::Stamp m_TriggerSeen;  // zero until the first build
-        Snapshot m_Applied;           // object files as in the running code
-        Snapshot m_Objects;           // as last scanned
+        std::string m_Trigger;       // set by the hrcpp command, which then does the building
+        detail::Stamp m_TriggerSeen; // zero until the first build
+        Snapshot m_Applied;          // object files as in the running code
+        Snapshot m_Objects;          // as last scanned
         std::chrono::steady_clock::time_point m_ObjectsSince;
+        std::chrono::steady_clock::time_point m_PatchStarted;
 
         // Watching and building
         Snapshot m_Built; // the files of the last build
@@ -286,6 +287,7 @@ namespace hrcpp
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -301,9 +303,9 @@ namespace hrcpp
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <ucontext.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 extern char** environ;
@@ -443,6 +445,45 @@ namespace hrcpp
             return true;
         }
 
+        // One line per event, with the time of day: "[hrcpp 13:45:02.120] changed src/game.cpp".
+        inline void note(const std::string& message)
+        {
+            timespec now = {};
+            clock_gettime(CLOCK_REALTIME, &now);
+            tm local = {};
+            localtime_r(&now.tv_sec, &local);
+            char time[16] = {};
+            std::strftime(time, sizeof time, "%H:%M:%S", &local);
+            std::fprintf(stderr, "[hrcpp %s.%03d] %s\n", time, static_cast<int>(now.tv_nsec / 1000000),
+                         message.c_str());
+        }
+
+        // The files that differ between two snapshots, for the log: "game.cpp, b.h and 3 more".
+        template <typename Snapshot> std::string changes(const Snapshot& before, const Snapshot& after)
+        {
+            std::vector<std::string> names;
+            for (const auto& file : after)
+            {
+                const auto old = before.find(file.first);
+                if (old == before.end() || old->second != file.second) names.push_back(file.first);
+            }
+            for (const auto& file : before)
+                if (!after.count(file.first)) names.push_back(file.first + " (removed)");
+            std::string text;
+            for (std::size_t i = 0; i < names.size() && i < 3; ++i)
+                text += (i ? ", " : "") + names[i];
+            if (names.size() > 3) text += " and " + std::to_string(names.size() - 3) + " more";
+            return text;
+        }
+
+        inline std::string readBinary(const std::string& path)
+        {
+            std::ifstream stream(path, std::ios::binary);
+            std::ostringstream bytes;
+            bytes << stream.rdbuf();
+            return bytes.str();
+        }
+
         inline std::string readFile(const std::string& path)
         {
             std::ostringstream text;
@@ -545,8 +586,7 @@ namespace hrcpp
         // Defined functions and global data of a library this process just linked.
         inline std::vector<Symbol> readSymbols(const std::string& path)
         {
-            std::ifstream stream(path, std::ios::binary);
-            const std::string file((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+            const std::string file = readBinary(path);
             std::vector<Symbol> symbols;
             Elf64_Ehdr header;
             if (file.size() < sizeof header) return symbols;
@@ -746,8 +786,7 @@ namespace hrcpp
         {
             undo.reserve(undo.size() + writes.size());
             for (const Write& write : writes)
-                undo.emplace_back(write.address,
-                                  std::string(reinterpret_cast<const char*>(write.address), JumpSize));
+                undo.emplace_back(write.address, std::string(reinterpret_cast<const char*>(write.address), JumpSize));
             const timespec moment = {0, 1000000};
             for (int attempt = 0; attempt < 100; ++attempt)
             {
@@ -781,8 +820,7 @@ namespace hrcpp
         // True when loading the library runs code of its own, such as global constructors.
         inline bool hasInitializers(const std::string& path)
         {
-            std::ifstream stream(path, std::ios::binary);
-            const std::string file((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+            const std::string file = readBinary(path);
             Elf64_Ehdr header;
             if (file.size() < sizeof header) return true;
             std::memcpy(&header, file.data(), sizeof header);
@@ -1171,7 +1209,8 @@ namespace hrcpp
 
     HotReloader::BuildResult HotReloader::compileAndLink(const CompileJob& job, Cache& cache)
     {
-        BuildResult result = {false, job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable, Snapshot()};
+        BuildResult result = {false,     job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable,
+                              Snapshot()};
         const std::vector<std::pair<std::string, Object*>> stale = findStaleObjects(job, cache);
         if (cache.objects.empty())
         {
@@ -1380,6 +1419,8 @@ namespace hrcpp
         m_Applied = m_Objects = scanObjects(m_ObjectDirectories);
         m_Seen = m_Built = scan(m_SourceDirectories, m_IncludeDirectories, m_Extensions, m_Excluded);
         m_Attached = true;
+        detail::note("attached: " + std::to_string(patchable) + " replaceable functions, watching " +
+                     std::to_string(m_Objects.size()) + " object files");
         return true;
 #else
         return fail("patching needs x86-64");
@@ -1389,6 +1430,7 @@ namespace hrcpp
     // Links the object files that differ from the running code, after the build command if asked.
     std::future<HotReloader::BuildResult> HotReloader::startProgramPatch(bool runBuildCommand)
     {
+        m_PatchStarted = std::chrono::steady_clock::now();
         CompileJob job = makeCompileJob(Snapshot(), false);
         job.name = "patch" + std::to_string(++m_Builds);
         job.flags = "-fPIC\n";
@@ -1458,6 +1500,7 @@ namespace hrcpp
             m_Seen = std::move(files);
             if (stable && m_Seen != m_Built)
             {
+                detail::note("changed " + detail::changes(m_Built, m_Seen) + "; building");
                 m_Built = m_Seen;
                 m_Pending = startProgramPatch(true);
             }
@@ -1469,6 +1512,7 @@ namespace hrcpp
         }
         else if (m_Objects != m_Applied && m_Objects != m_Built && after - m_ObjectsSince > std::chrono::seconds(1))
         {
+            detail::note("rebuilt " + detail::changes(m_Applied, m_Objects));
             m_Built = m_Objects; // not again until something else changes
             m_Pending = startProgramPatch(false);
         }
@@ -1480,7 +1524,7 @@ namespace hrcpp
     bool HotReloader::fail(const std::string& message)
     {
         m_Error = message;
-        std::fprintf(stderr, "[hrcpp] %s\n", m_Error.c_str());
+        detail::note("error: " + m_Error);
         return false;
     }
 
@@ -1507,7 +1551,9 @@ namespace hrcpp
         if (!m_ObjectDirectories.empty())
         {
             m_Applied = result.objects;
-            std::fprintf(stderr, "[hrcpp] replaced the code of %d object file(s)\n", result.compiled);
+            const auto took = std::chrono::steady_clock::now() - m_PatchStarted;
+            detail::note("patched " + std::to_string(result.compiled) + " object file(s) in " +
+                         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()) + " ms");
         }
         if (result.patch) announceReload(); // swapModule() announces while the old code is still loaded
         return true;

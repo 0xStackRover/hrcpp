@@ -8,25 +8,29 @@
 namespace
 {
     volatile sig_atomic_t stopping = 0;
-    void stop(int)
+    volatile sig_atomic_t interrupted = 0; // Ctrl+C, as opposed to "hrcpp stop"
+    void stop(int signal)
     {
         stopping = 1;
+        interrupted = signal == SIGINT;
     }
 
-    const char* const USAGE =
-        "usage: hrcpp [-d] [-w DIR]... [-x NAME]... [-e EXT]... [-o OBJECT_DIR]... [-b BUILD_COMMAND] [-- PROGRAM ARGS...]\n"
-        "       hrcpp init      write a .hrcpp file for this project\n"
-        "       hrcpp stop\n"
-        "  -d       run as a daemon: output goes to .hrcpp.log, one per directory\n"
-        "  stop     stop the daemon started in this directory\n"
-        "  -w DIR   watch this directory (default: .)\n"
-        "  -x NAME  skip directories or files with this name\n"
-        "  -e EXT   also watch this extension, e.g. .proto\n"
-        "  -b CMD   shell command to run after a change\n"
-        "  -o DIR   object files of your build: replace changed functions in the running\n"
-        "           program instead of restarting it\n"
-        "  --       program to (re)start once the build succeeds\n"
-        "Without -b and --, options are read from .hrcpp in this directory.\n";
+    using hrcpp::detail::note;
+
+    const char* const USAGE = "usage: hrcpp [-d] [-w DIR]... [-x NAME]... [-e EXT]... [-o OBJECT_DIR]... [-b "
+                              "BUILD_COMMAND] [-- PROGRAM ARGS...]\n"
+                              "       hrcpp init      write a .hrcpp file for this project\n"
+                              "       hrcpp stop\n"
+                              "  -d       run as a daemon: output goes to .hrcpp.log, one per directory\n"
+                              "  stop     stop the daemon started in this directory\n"
+                              "  -w DIR   watch this directory (default: .)\n"
+                              "  -x NAME  skip directories or files with this name\n"
+                              "  -e EXT   also watch this extension, e.g. .proto\n"
+                              "  -b CMD   shell command to run after a change\n"
+                              "  -o DIR   object files of your build: replace changed functions in the running\n"
+                              "           program instead of restarting it\n"
+                              "  --       program to (re)start once the build succeeds\n"
+                              "Without -b and --, options are read from .hrcpp in this directory.\n";
 
     void napMilliseconds(int ms)
     {
@@ -99,7 +103,7 @@ namespace
         posix_spawnattr_destroy(&attributes);
         posix_spawn_file_actions_destroy(&actions);
         if (error == 0) return child;
-        std::fprintf(stderr, "[hrcpp] cannot run %s\n", words[0].c_str());
+        note("error: cannot run " + words[0]);
         return 0;
     }
 
@@ -328,20 +332,31 @@ namespace
         {
             if (changed)
             {
-                std::fprintf(stderr, "[hrcpp] building\n");
+                if (!options.command.empty()) note("building: " + options.command);
+                const auto started = std::chrono::steady_clock::now();
                 if (build(options.command))
                 {
+                    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - started);
+                    if (!options.command.empty()) note("built in " + std::to_string(took.count()) + " ms");
                     // With object files to patch from, a running program is left running.
-                    if (options.objects.empty()) terminate(running);
+                    if (options.objects.empty() && running)
+                    {
+                        note("restarting the program");
+                        terminate(running);
+                    }
                     if (running)
                     {
                         if (!g_Trigger.empty()) touchTrigger();
                     }
                     else if (!options.program.empty() && !stopping)
+                    {
                         running = startProgram(options);
+                        if (running) note("started the program (pid " + std::to_string(running) + ")");
+                    }
                 }
                 else if (!stopping)
-                    std::fprintf(stderr, "[hrcpp] build failed, waiting for changes\n");
+                    note("error: build failed (see above), the old code keeps running");
                 changed = false;
             }
             const auto wait = hrcpp::detail::scanDelay(scanTook, std::chrono::milliseconds(200));
@@ -350,7 +365,7 @@ namespace
             {
                 kill(-running, SIGKILL); // leftovers in its group
                 running = 0;
-                std::fprintf(stderr, "[hrcpp] program exited, waiting for changes\n");
+                note("program exited, waiting for changes");
             }
             const auto start = std::chrono::steady_clock::now();
             const Snapshot files = snapshot(options);
@@ -358,10 +373,15 @@ namespace
             if (files == built) continue;
             napMilliseconds(200); // let a save finish
             if (snapshot(options) != files) continue;
+            note("changed " + hrcpp::detail::changes(built, files));
             built = files;
             changed = true;
         }
-        terminate(running);
+        // Ctrl+C lets go of a program that is being patched; it keeps running.
+        if (running && interrupted && !options.objects.empty())
+            note("detached: the program (pid " + std::to_string(running) + ") keeps running");
+        else
+            terminate(running);
     }
 } // namespace
 
