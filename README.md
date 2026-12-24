@@ -10,20 +10,79 @@ Live reload for C++. Save a file and see the change, without restarting by hand.
 
 Linux, C++11 and later, GCC or Clang. A development tool, not for shipping to users.
 
-## The command
+## Install
 
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-    cmake --build build
-    sudo cmake --install build
+Needs CMake 3.16+ and GCC or Clang.
+
+```bash
+git clone https://github.com/0xStackRover/hrcpp
+./hrcpp/install.sh                        # into ~/.local
+sudo ./hrcpp/install.sh /usr/local        # or for everyone
+```
+
+This installs the `hrcpp` command, `hrcpp.h`, and the files CMake and
+`pkg-config` look for. To remove it, delete those from the prefix.
+
+## The command
 
 In your project:
 
-    hrcpp -w src -w include -b "cmake --build build -j" -- ./build/app --port 8080
+```bash
+hrcpp -w src -w include -b "cmake --build build -j" -- ./build/app --port 8080
+```
 
 It rebuilds on any change to C, C++ or CMake files and Makefiles. If the build
 fails, the old program keeps running. Hidden directories and CMake build trees
 are not watched; skip others with `-x NAME`. The program's standard input is
 closed.
+
+### As a daemon
+
+```bash
+hrcpp -d -w src -b "make app" -- ./app    # returns at once
+tail -f .hrcpp.log                        # build and program output
+hrcpp stop                                # stops the program too
+```
+
+There is one daemon per directory: run `stop` where you started it. It does not
+start again after a reboot.
+
+## In your build scripts
+
+The command works with any build system. Add a `watch` target and everyone on
+the project gets it.
+
+CMake (`cmake --build build --target watch`):
+
+```cmake
+find_program(HRCPP hrcpp)
+if(HRCPP)
+    add_custom_target(watch
+        COMMAND ${HRCPP} -w ${CMAKE_SOURCE_DIR}/src
+                -b "${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target app"
+                -- $<TARGET_FILE:app>
+        USES_TERMINAL VERBATIM)
+endif()
+```
+
+Make (`make watch`):
+
+```make
+watch:
+	hrcpp -w src -b "$(MAKE) app" -- ./app
+```
+
+Premake (`premake5 watch`):
+
+```lua
+newaction {
+    trigger = "watch",
+    description = "Rebuild and restart on change",
+    execute = function()
+        os.execute('hrcpp -w src -b "premake5 gmake2 && make" -- ./bin/Debug/app')
+    end
+}
+```
 
 ## Use it
 
@@ -52,13 +111,39 @@ HR_EXPORT void tick(State* state) { /* ... */ }
 
 (Include `hrcpp.h` there too if your editor complains about `HR_EXPORT`.)
 
-Older toolchains may need `-pthread -ldl`. Or use CMake, with either
+With other build systems, `pkg-config --cflags --libs hrcpp` gives the flags
+for an installed copy. With CMake, use either
 
 ```cmake
 add_subdirectory(hrcpp)            # a copy of this repository
-# or: find_package(hrcpp 0.2 REQUIRED)   # after `cmake --install build`
+# or: find_package(hrcpp 0.3 REQUIRED)   # after `cmake --install build`
 target_link_libraries(your_app PRIVATE hrcpp::hrcpp)
 ```
+
+## Function patching
+
+By default a reload swaps the whole module, so its globals reset. With patching,
+only the recompiled files are linked and the old functions are redirected to
+them (x86-64 only):
+
+```cpp
+reloader.setPatching(true);   // before the first build()
+reloader.build();
+auto* tick = reloader.function<void()>("tick"); // stays valid across patches
+```
+
+- Non-static globals keep their values. A changed initial value shows only
+  after `build()`, which reloads and resets everything.
+- `static` variables, those in functions or anonymous namespaces included,
+  reset when their file is recompiled.
+- Constructors of the globals in a recompiled file run again. The values are
+  restored, but side effects repeat and what they allocate leaks.
+- A global or vtable that changes size is refused: call `build()`. A changed
+  layout of **heap** objects is **not** detected and corrupts them, so call
+  `build()` after changing a class's members.
+- No other thread may be running module code during `update()`.
+- Module functions are built with `-fno-inline`, so they run slower. In files
+  that share a name, stored pointers to `static` functions keep the old code.
 
 ## Large codebases
 
@@ -109,6 +194,11 @@ flowchart LR
 
 ## Architecture
 
+The diagram above is the default module swap. With patching, the link step takes
+only recompiled files, and after `dlopen` a jump is written over each old
+function. Symbols are read from the library's ELF symbol table. The jumps are
+removed again before anything is unloaded.
+
 ```
 include/hrcpp.h        the whole library: HotReloader
 tools/hrcpp.cpp        the hrcpp command
@@ -140,8 +230,8 @@ build command with `sh -c`, and restarts your program in its own process group.
 
 ## Rules
 
-- **Keep state in the host.** Module globals reset on every reload.
-- **Do not keep pointers into a module.** Function pointers, vtables, string
+- **Keep state in the host.** Module globals reset on every module swap.
+- Without patching, **do not keep pointers into a module.** Function pointers, vtables, string
   literals and `std::function`s die when it is unloaded. Use `onReload` to
   save or recreate them; the old code is still loaded while it runs.
 - Stop any thread the module started before it is replaced (in `onReload`).

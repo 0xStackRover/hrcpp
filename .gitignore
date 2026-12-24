@@ -23,4 +23,6 @@ thirdparty/termcolor/
 
 # Graphify output is rebuilt locally
 graphify-out/
+.hrcpp.log
+.hrcpp.pid
 !.claude/settings.json

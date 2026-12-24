@@ -25,3 +25,9 @@ jobs:
             ctest --test-dir build$std --output-on-failure
             echo "::endgroup::"
           done
+      - name: Install and use the installed copy
+        run: |
+          ./install.sh "$RUNNER_TEMP/hrcpp"
+          "$RUNNER_TEMP/hrcpp/bin/hrcpp" --help
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/hrcpp/share/pkgconfig"
+          $CXX -std=c++11 example/main.cpp $(pkg-config --cflags --libs hrcpp) -DHRCPP_EXAMPLE_DIR='"example/game"' -o "$RUNNER_TEMP/example"

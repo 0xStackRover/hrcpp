@@ -4,7 +4,7 @@ set -eu
 hrcpp=$(realpath "$1")
 dir=$(mktemp -d)
 pid=
-trap 'test -z "$pid" || kill "$pid" 2>/dev/null || true; rm -rf "$dir"' EXIT
+trap 'test -z "$pid" || kill "$pid" 2>/dev/null || true; "$hrcpp" stop >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
 cd "$dir"
 mkdir src
 echo one > src/a.cpp
@@ -29,4 +29,17 @@ wait_for "one two three "
 kill "$pid"
 wait "$pid"
 pid=
+
+# daemon mode
+rm runs
+echo one > src/a.cpp
+"$hrcpp" -d -w src -b 'grep -v broken src/a.cpp > out' -- sh -c 'cat out >> runs; echo $$ > program.pid; exec sleep 30' > /dev/null
+wait_for "one "
+if "$hrcpp" -d -w src -b true 2>/dev/null; then echo "FAILED: second daemon started"; exit 1; fi
+echo two > src/a.cpp
+wait_for "one two "
+"$hrcpp" stop
+if kill -0 "$(cat program.pid)" 2>/dev/null; then echo "FAILED: program survived stop"; exit 1; fi
+if "$hrcpp" stop 2>/dev/null; then echo "FAILED: stopped twice"; exit 1; fi
+grep -q building .hrcpp.log
 echo OK

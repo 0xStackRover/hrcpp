@@ -1,6 +1,6 @@
 # Optional: include/hrcpp.h works on its own.
 cmake_minimum_required(VERSION 3.16)
-project(hrcpp VERSION 0.2.0 LANGUAGES CXX)
+project(hrcpp VERSION 0.3.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "hrcpp supports Linux only")
@@ -48,6 +48,11 @@ if(HRCPP_BUILD_TESTS)
     target_link_libraries(reload_test PRIVATE hrcpp::hrcpp)
     target_compile_definitions(reload_test PRIVATE HRCPP_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME reload_test COMMAND reload_test)
+    if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+        add_executable(patch_test test/patch_test.cpp)
+        target_link_libraries(patch_test PRIVATE hrcpp::hrcpp)
+        add_test(NAME patch_test COMMAND patch_test)
+    endif()
     if(HRCPP_BUILD_TOOL)
         add_test(NAME cli_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/cli_test.sh $<TARGET_FILE:hrcpp_cli>)
     endif()
@@ -61,3 +66,5 @@ write_basic_package_version_file(hrcppConfigVersion.cmake
     COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT)
 install(FILES cmake/hrcppConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/hrcppConfigVersion.cmake
     DESTINATION ${HRCPP_CMAKE_DIR})
+configure_file(cmake/hrcpp.pc.in hrcpp.pc @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hrcpp.pc DESTINATION ${CMAKE_INSTALL_DATADIR}/pkgconfig)
