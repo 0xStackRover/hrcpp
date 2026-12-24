@@ -19,7 +19,8 @@ namespace
 
     const char* const USAGE = "usage: hrcpp [-d] [-w DIR]... [-x NAME]... [-e EXT]... [-o OBJECT_DIR]... [-b "
                               "BUILD_COMMAND] [-- PROGRAM ARGS...]\n"
-                              "       hrcpp init      write a .hrcpp file for this project\n"
+                              "       hrcpp           set the project up if needed, then build, run and hot reload it\n"
+                              "       hrcpp init      only write the .hrcpp file\n"
                               "       hrcpp stop\n"
                               "  -d       run as a daemon: output goes to .hrcpp.log, one per directory\n"
                               "  stop     stop the daemon started in this directory\n"
@@ -162,30 +163,111 @@ namespace
         return true;
     }
 
-    int init()
+    bool exists(const char* path)
     {
-        const auto has = [](const char* path) { return access(path, F_OK) == 0; };
+        return access(path, F_OK) == 0;
+    }
+
+    bool hasMakefile()
+    {
+        return exists("Makefile") || exists("makefile") || exists("GNUmakefile");
+    }
+
+    // What patching needs from the compiler, checked against the compiler that will be used.
+    std::string patchFlags()
+    {
+        std::string flags = "-g -fPIC -fpatchable-function-entry=16 -fno-inline";
+        const char* compiler = std::getenv("CXX");
+        const std::string probe = std::string(compiler && *compiler ? compiler : "c++") +
+                                  " -Werror -fsemantic-interposition -x c++ -E /dev/null";
+        if (hrcpp::detail::execute({"/bin/sh", "-c", probe}, "/dev/null")) flags += " -fsemantic-interposition";
+        return flags;
+    }
+
+    // The .hrcpp file for the project in this directory, "" when its build tool is not recognised.
+    std::string setup()
+    {
+        if (exists("Cargo.toml")) return "build = cargo build\nrun = cargo run\n";
+        if (exists("go.mod")) return "build = go build -o app .\nrun = ./app\n";
+        if (exists("build.zig")) return "build = zig build\nrun = zig build run\n";
+        if (exists("CMakeLists.txt"))
+        {
+            const std::string flags = patchFlags();
+            return "# A build directory of hrcpp's own, so that yours stays as it is.\n"
+                   "build = cmake -S . -B .hrcpp-build -DCMAKE_BUILD_TYPE=Debug \"-DCMAKE_C_FLAGS=" +
+                   flags + "\" \"-DCMAKE_CXX_FLAGS=" + flags +
+                   "\" -DCMAKE_EXE_LINKER_FLAGS=-rdynamic && cmake --build .hrcpp-build -j\n"
+                   "objects = .hrcpp-build\n";
+        }
+        if (hasMakefile())
+        {
+            const std::string flags = patchFlags() + " -rdynamic";
+            return "build = make -j CC=\"${CC:-cc} " + flags + "\" CXX=\"${CXX:-c++} " + flags + "\"\nobjects = .\n";
+        }
+        return "";
+    }
+
+    // `guess`: write a plain compile line even when there is nothing to recognise.
+    bool writeConfig(bool guess)
+    {
         struct stat existing;
         if (lstat(".hrcpp", &existing) == 0) // a dangling link too: writing would follow it
         {
             std::fprintf(stderr, "[hrcpp] .hrcpp already exists\n");
-            return 1;
+            return false;
         }
-        const char* commands =
-            has("Cargo.toml")       ? "build = cargo build\nrun = cargo run\n"
-            : has("go.mod")         ? "build = go build -o app .\nrun = ./app\n"
-            : has("build.zig")      ? "build = zig build\nrun = zig build run\n"
-            : has("CMakeLists.txt") ? "build = cmake -S . -B build && cmake --build build -j\n"
-                                      "# Set this to your program:\n# run = ./build/your_program\n# To patch it while "
-                                      "it runs instead of restarting (docs/GUIDE.md):\n# objects = build\n"
-            : has("Makefile") ? "build = make -j\n# Set this to your program:\n# run = ./your_program\n# To patch it "
-                                "while it runs instead of restarting (docs/GUIDE.md):\n# objects = .\n"
-                              : "build = c++ -std=c++17 *.cpp -o app\nrun = ./app\n";
-        std::ofstream(".hrcpp") << "# Run \"hrcpp\" here, or \"hrcpp -d\" for the background and \"hrcpp stop\".\n"
+        std::string lines = setup();
+        bool sources = false;
+        for (const hrcpp::detail::Entry& entry : hrcpp::detail::list("."))
+            sources = sources || hrcpp::detail::isSource(entry.path);
+        if (lines.empty() && (guess || sources)) lines = "build = c++ -std=c++17 *.cpp -o app\nrun = ./app\n";
+        if (lines.empty())
+        {
+            std::fprintf(stderr, "[hrcpp] nothing to set up here: say how to build with -b and what to run after --\n");
+            return false;
+        }
+        std::ofstream(".hrcpp") << "# Written by hrcpp; change what you like. \"run = ./program\" names the program.\n"
                                    "watch = .\n"
-                                << commands;
-        std::printf("[hrcpp] wrote .hrcpp, check it before running\n");
-        return 0;
+                                << lines;
+        note("wrote .hrcpp");
+        return true;
+    }
+
+    int init()
+    {
+        return writeConfig(true) ? 0 : 1;
+    }
+
+    // Programs (not libraries) under `directory`.
+    std::vector<std::string> findPrograms(const std::string& directory)
+    {
+        std::vector<std::string> found, pending(1, directory);
+        while (!pending.empty())
+        {
+            const std::string current = pending.back();
+            pending.pop_back();
+            for (const hrcpp::detail::Entry& entry : hrcpp::detail::list(current))
+            {
+                const std::string name = entry.path.substr(entry.path.rfind('/') + 1);
+                if (entry.directory)
+                {
+                    if (name[0] != '.' && name != "CMakeFiles") pending.push_back(entry.path);
+                    continue;
+                }
+                if (name.find(".so") != std::string::npos || access(entry.path.c_str(), X_OK) != 0) continue;
+                unsigned char header[18] = {};
+                std::ifstream(entry.path, std::ios::binary).read(reinterpret_cast<char*>(header), sizeof header);
+                // An ELF executable: fixed (2) or position independent (3).
+                if (std::memcmp(header,
+                                "\x7f"
+                                "ELF",
+                                4) == 0 &&
+                    (header[16] == 2 || header[16] == 3))
+                    found.push_back(entry.path);
+            }
+        }
+        std::sort(found.begin(), found.end());
+        return found;
     }
 
     // ---- Daemon -------------------------------------------------------------------------------
@@ -258,10 +340,20 @@ namespace
         return "";
     }
 
-    void touchTrigger()
+    // Tells the helper that a build finished, and whether the program has to start over.
+    void touchTrigger(bool restart)
     {
         static int builds = 0;
-        std::ofstream(g_Trigger) << std::string(static_cast<std::size_t>(++builds), '.'); // a new size each time
+        // A new size each time, so the helper sees it.
+        std::ofstream(g_Trigger) << (restart ? "restart" : "patch")
+                                 << std::string(static_cast<std::size_t>(++builds), '.');
+    }
+
+    bool isBuildFile(const std::string& path)
+    {
+        const std::string name = path.substr(path.rfind('/') + 1);
+        return name == "CMakeLists.txt" || name == "Makefile" || name == "makefile" || name == "GNUmakefile" ||
+               hrcpp::detail::hasExtension(path, " .cmake ");
     }
 
     // Loads the helper into the program only: not into the build command or the command itself.
@@ -324,11 +416,12 @@ namespace
     }
 
     // Rebuilds and restarts until told to stop.
-    void watch(const Options& options)
+    void watch(Options options, bool fresh)
     {
         pid_t running = 0;
         Snapshot built = snapshot(options);
         bool changed = true;
+        bool buildChanged = false; // flags or libraries may differ: build all of it and start over
         std::chrono::steady_clock::duration scanTook{};
         while (!stopping)
         {
@@ -336,8 +429,29 @@ namespace
             {
                 if (!options.command.empty()) note("building: " + options.command);
                 const auto started = std::chrono::steady_clock::now();
-                if (build(options.command))
+                // Right after setup, make must rebuild what it built without the patching flags.
+                const bool succeeded =
+                    build((fresh || buildChanged) && hasMakefile() && options.command.compare(0, 5, "make ") == 0
+                              ? options.command + " -B"
+                              : options.command);
+                if (succeeded)
                 {
+                    fresh = false;
+                    if (options.program.empty() && !options.objects.empty())
+                    {
+                        const std::vector<std::string> programs = findPrograms(options.objects.front());
+                        if (programs.size() == 1)
+                            options.program = programs;
+                        else
+                        {
+                            std::string names;
+                            for (const std::string& program : programs)
+                                names += " " + program;
+                            note(programs.empty()
+                                     ? "error: the build made no program"
+                                     : "error: several programs, add run = one of them to .hrcpp:" + names);
+                        }
+                    }
                     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - started);
                     if (!options.command.empty()) note("built in " + std::to_string(took.count()) + " ms");
@@ -349,7 +463,7 @@ namespace
                     }
                     if (running)
                     {
-                        if (!g_Trigger.empty()) touchTrigger();
+                        if (!g_Trigger.empty()) touchTrigger(buildChanged);
                     }
                     else if (!options.program.empty() && !stopping)
                     {
@@ -357,6 +471,8 @@ namespace
                         if (running) note("started the program (pid " + std::to_string(running) + ")");
                     }
                 }
+                if (succeeded)
+                    buildChanged = false;
                 else if (!stopping)
                     note("error: build failed (see above), the old code keeps running");
                 changed = false;
@@ -376,6 +492,12 @@ namespace
             napMilliseconds(200); // let a save finish
             if (snapshot(options) != files) continue;
             note("changed " + hrcpp::detail::changes(built, files));
+            for (const auto& file : files)
+            {
+                const auto before = built.find(file.first);
+                if ((before == built.end() || before->second != file.second) && isBuildFile(file.first))
+                    buildChanged = true;
+            }
             built = files;
             changed = true;
         }
@@ -397,6 +519,16 @@ int main(int argc, char** argv)
     const int status = parseArguments(argc, argv, options, background);
     if (status >= 0) return status;
 
+    // "hrcpp" alone sets a project up the first time.
+    bool fresh = false;
+    if (argc == 1 || (argc == 2 && background))
+    {
+        if (!exists(".hrcpp"))
+        {
+            if (!writeConfig(false)) return 2;
+            fresh = true;
+        }
+    }
     if (options.command.empty() && options.program.empty()) readConfig(options);
     if (options.command.empty() && options.program.empty())
     {
@@ -434,6 +566,6 @@ int main(int argc, char** argv)
     signal(SIGTERM, stop);
     signal(SIGHUP, stop);
     if (background) daemonize();
-    watch(options);
+    watch(options, fresh);
     if (!g_Trigger.empty()) unlink(g_Trigger.c_str());
 }

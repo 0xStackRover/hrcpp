@@ -12,6 +12,7 @@ decision record before changing what it decided (`docs/adr/`).
 - The command and the library behave the same: put behaviour in `hrcpp.h` (0009).
 - Stay thin: one header, C++11, no dependencies (0001).
 - While threads are paused, allocate nothing and take no lock: a paused thread may hold it.
+- When a change might not be safe to patch in, restart (0011).
 - Log through `detail::note`; no log files of our own (0010).
 - There is no CI, and none should be added (0007).
 - A new decision gets a new record; accepted ones are superseded, not rewritten.

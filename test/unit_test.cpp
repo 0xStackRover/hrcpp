@@ -134,6 +134,33 @@ static void logColors()
     CHECK(std::string(detail::colorOf("program exited")).empty());
 }
 
+static void layouts()
+{
+    const std::string cu = " <0><b>: Abbrev Number: 1 (DW_TAG_compile_unit)\n"
+                           " <1><20>: Abbrev Number: 2 (DW_TAG_base_type)\n"
+                           "    <21>   DW_AT_name        : (indirect string, offset: 0x5): int\n"
+                           " <1><2d>: Abbrev Number: 3 (DW_TAG_structure_type)\n"
+                           "    <2e>   DW_AT_name        : World\n"
+                           "    <32>   DW_AT_byte_size   : 4\n"
+                           " <2><3a>: Abbrev Number: 4 (DW_TAG_member)\n"
+                           "    <3b>   DW_AT_name        : ticks\n"
+                           "    <3f>   DW_AT_type        : <0x20>\n"
+                           "    <43>   DW_AT_data_member_location: 0\n";
+    const auto read = [](const std::string& text) {
+        std::istringstream stream(text);
+        detail::Layouts types;
+        CHECK(detail::parseLayouts(stream, types));
+        return types;
+    };
+    std::string renamed = cu;
+    renamed.replace(renamed.find(": ticks"), 7, ": frame");
+    CHECK(detail::changedLayout(read(cu), read(cu)).empty());
+    CHECK(detail::changedLayout(read(cu), read(renamed)) == "World");
+    std::istringstream nothing("no debug information");
+    detail::Layouts types;
+    CHECK(!detail::parseLayouts(nothing, types));
+}
+
 int main()
 {
     paths();
@@ -143,5 +170,6 @@ int main()
     lostExitStatus();
     delays();
     logColors();
+    layouts();
     std::puts("OK");
 }
