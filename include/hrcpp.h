@@ -445,7 +445,20 @@ namespace hrcpp
             return true;
         }
 
+        // Red for errors, yellow for changes, green for results. None for other lines.
+        inline const char* colorOf(const std::string& message)
+        {
+            const auto starts = [&message](const char* word) {
+                return message.compare(0, std::strlen(word), word) == 0;
+            };
+            if (starts("error")) return "\033[31m";
+            if (starts("changed") || starts("rebuilt") || starts("restarting")) return "\033[33m";
+            if (starts("patched") || starts("built in") || starts("attached") || starts("started")) return "\033[32m";
+            return "";
+        }
+
         // One line per event, with the time of day: "[hrcpp 13:45:02.120] changed src/game.cpp".
+        // Colored only on a terminal, so that log files stay plain; NO_COLOR turns it off.
         inline void note(const std::string& message)
         {
             timespec now = {};
@@ -454,8 +467,10 @@ namespace hrcpp
             localtime_r(&now.tv_sec, &local);
             char time[16] = {};
             std::strftime(time, sizeof time, "%H:%M:%S", &local);
-            std::fprintf(stderr, "[hrcpp %s.%03d] %s\n", time, static_cast<int>(now.tv_nsec / 1000000),
-                         message.c_str());
+            const char* noColor = std::getenv("NO_COLOR");
+            const char* color = isatty(2) && !(noColor && *noColor) ? colorOf(message) : "";
+            std::fprintf(stderr, "%s[hrcpp %s.%03d] %s%s\n", color, time, static_cast<int>(now.tv_nsec / 1000000),
+                         message.c_str(), *color ? "\033[0m" : "");
         }
 
         // The files that differ between two snapshots, for the log: "game.cpp, b.h and 3 more".
@@ -1008,7 +1023,11 @@ namespace hrcpp
 #ifndef HRCPP_AGENT
         setenv("HRCPP_LIBRARY", "1", 1);
 #endif
-        m_ObjectDirectories.push_back(detail::normalize(objectDirectory));
+        // Absolute, so that a program which changes directory is still patched.
+        char* absolute = realpath(objectDirectory.c_str(), nullptr);
+        if (!absolute) detail::note("error: no such object directory: " + objectDirectory);
+        m_ObjectDirectories.push_back(absolute ? std::string(absolute) : detail::normalize(objectDirectory));
+        std::free(absolute);
     }
     bool HotReloader::loadConfig(const std::string& path)
     {

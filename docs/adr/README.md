@@ -10,3 +10,4 @@ number; do not rewrite an accepted one, supersede it.
 - [0005. Delegate to the user's build command](0005-build-command.md)
 - [0006. Poll file times and sizes](0006-polling.md)
 - [0007. No continuous integration service](0007-no-ci.md)
+- [0008. Patch a running program from the build tool's object files](0008-patch-from-object-files.md)

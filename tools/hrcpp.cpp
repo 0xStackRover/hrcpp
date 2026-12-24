@@ -171,14 +171,16 @@ namespace
             std::fprintf(stderr, "[hrcpp] .hrcpp already exists\n");
             return 1;
         }
-        const char* commands = has("Cargo.toml")       ? "build = cargo build\nrun = cargo run\n"
-                               : has("go.mod")         ? "build = go build -o app .\nrun = ./app\n"
-                               : has("build.zig")      ? "build = zig build\nrun = zig build run\n"
-                               : has("CMakeLists.txt") ? "build = cmake -S . -B build && cmake --build build -j\n"
-                                                         "# Set this to your program:\n# run = ./build/your_program\n"
-                               : has("Makefile")
-                                   ? "build = make -j\n# Set this to your program:\n# run = ./your_program\n"
-                                   : "build = c++ -std=c++17 *.cpp -o app\nrun = ./app\n";
+        const char* commands =
+            has("Cargo.toml")       ? "build = cargo build\nrun = cargo run\n"
+            : has("go.mod")         ? "build = go build -o app .\nrun = ./app\n"
+            : has("build.zig")      ? "build = zig build\nrun = zig build run\n"
+            : has("CMakeLists.txt") ? "build = cmake -S . -B build && cmake --build build -j\n"
+                                      "# Set this to your program:\n# run = ./build/your_program\n# To patch it while "
+                                      "it runs instead of restarting (docs/GUIDE.md):\n# objects = build\n"
+            : has("Makefile") ? "build = make -j\n# Set this to your program:\n# run = ./your_program\n# To patch it "
+                                "while it runs instead of restarting (docs/GUIDE.md):\n# objects = .\n"
+                              : "build = c++ -std=c++17 *.cpp -o app\nrun = ./app\n";
         std::ofstream(".hrcpp") << "# Run \"hrcpp\" here, or \"hrcpp -d\" for the background and \"hrcpp stop\".\n"
                                    "watch = .\n"
                                 << commands;

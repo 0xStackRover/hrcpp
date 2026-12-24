@@ -136,6 +136,7 @@ start "$hrcpp"
 edit_and_check
 grep -qE '^\[hrcpp [0-9:]{8}\.[0-9]{3}\] changed .*game\.cpp' out.log || { echo "FAILED: no timestamped log"; exit 1; }
 grep -q 'error: build failed' out.log
+if grep -q "$(printf '\033')\[3" out.log; then echo "FAILED: color codes in a log file"; exit 1; fi
 # Ctrl+C detaches: the program keeps running. (The shell ignores SIGINT for background jobs.)
 pid=$(awk '/^pid/ {print $2; exit}' out.log)
 kill -INT "$group"
@@ -145,6 +146,14 @@ wait_for detached
 kill -0 "$pid" || { echo "FAILED: detach stopped the program"; exit 1; }
 kill "$pid"
 echo "ok command"
+if command -v script > /dev/null; then
+    fresh
+    make -s
+    start script -qfc "'$hrcpp' -b true -- true" /dev/null
+    wait_for "$(printf '\033')\[32m\[hrcpp .*started"
+    stop
+    echo "ok colors"
+fi
 
 # 2. your build tool runs by itself; hrcpp only watches its object files
 fresh
