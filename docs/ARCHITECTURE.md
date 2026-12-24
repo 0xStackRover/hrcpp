@@ -69,4 +69,12 @@ With patching, the link takes only recompiled files, and after `dlopen` a jump i
 written over each old function. The jumps are removed again before anything is
 unloaded. Symbols come from the library's ELF symbol table.
 
+## Patching a running program
+
+With `patchProgram`, the "module" is the program itself: `attach` records the
+functions and globals of the program and its libraries, `startProgramPatch`
+links the object files that differ, and `applyPatch` redirects the functions
+while `pauseThreads` holds the other threads outside the bytes being written.
+`tools/agent.cpp` is the helper the command preloads; it attaches before `main`.
+
 Reasons for these choices are in [the decision records](adr/README.md).

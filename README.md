@@ -3,9 +3,12 @@
 Live reload for compiled languages. Save a file and see the change, without
 restarting by hand.
 
-- **`hrcpp` command**: like nodemon or air. Watches your sources, runs your
-  build and restarts your program. C, C++, Rust, Go, Zig and anything else with
-  a build command. No code changes.
+- **Patching** (C and C++, x86-64): your build tool compiles, hrcpp replaces the
+  changed functions in the running program. State stays.
+  [How](docs/GUIDE.md#patch-the-running-program).
+- **`hrcpp` command**: watches your sources and runs your build, then patches,
+  or like nodemon restarts the program (C++, Rust, Go, Zig, anything with a
+  build command). No code changes.
 - **`hrcpp.h` library**: swaps new code into a running C++ host, keeping its
   state. For game engines, servers, simulations and other long-running apps.
 

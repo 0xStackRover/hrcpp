@@ -126,6 +126,14 @@ static void delays()
     CHECK(detail::scanDelay(milliseconds(900), milliseconds(100)) == milliseconds(2000));
 }
 
+static void logColors()
+{
+    CHECK(std::string(detail::colorOf("error: x")) == "\033[31m");
+    CHECK(std::string(detail::colorOf("changed a.cpp")) == "\033[33m");
+    CHECK(std::string(detail::colorOf("patched 1 object file(s)")) == "\033[32m");
+    CHECK(std::string(detail::colorOf("program exited")).empty());
+}
+
 int main()
 {
     paths();
@@ -134,5 +142,6 @@ int main()
     processes();
     lostExitStatus();
     delays();
+    logColors();
     std::puts("OK");
 }

@@ -28,12 +28,18 @@ main() {
     # Unquoted: CXX may hold a launcher, e.g. "ccache g++".
     $cxx -std=c++11 -O2 -pthread -I"$source/include" "$source/tools/hrcpp.cpp" -o "$work/hrcpp" -ldl
 
+    echo "building the helper that patches running programs"
+    $cxx -std=c++11 -O2 -pthread -shared -fPIC -fvisibility=hidden -Wl,-Bsymbolic -I"$source/include" \
+        "$source/tools/agent.cpp" -o "$work/libhrcpp_agent.so" -ldl
+
     version=$(sed -n 's/^project(hrcpp VERSION \([0-9.]*\).*/\1/p' "$source/CMakeLists.txt")
     sed -e 's|@CMAKE_INSTALL_INCLUDEDIR@|include|' -e "s|@PROJECT_VERSION@|$version|" \
         "$source/cmake/hrcpp.pc.in" > "$work/hrcpp.pc"
 
     install -d "$prefix/bin" "$prefix/include" "$prefix/share/pkgconfig" "$prefix/share/cmake/hrcpp"
+    install -d "$prefix/lib/hrcpp"
     install -m 755 "$work/hrcpp" "$prefix/bin/hrcpp"
+    install -m 644 "$work/libhrcpp_agent.so" "$prefix/lib/hrcpp/libhrcpp_agent.so"
     install -m 644 "$source/include/hrcpp.h" "$prefix/include/hrcpp.h"
     install -m 644 "$work/hrcpp.pc" "$prefix/share/pkgconfig/hrcpp.pc"
     install -m 644 "$source/cmake/hrcppConfig.cmake" "$prefix/share/cmake/hrcpp/hrcppConfig.cmake"
