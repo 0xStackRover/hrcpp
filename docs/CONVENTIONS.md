@@ -48,9 +48,9 @@ Every behaviour change needs a test that fails without it. Tests use `CHECK` fro
 ## Format and check
 
 ```bash
-clang-format -i include/hrcpp.h tools/hrcpp.cpp test/*.cpp test/support.h
+clang-format -i include/hrcpp.h tools/*.cpp test/*.cpp test/support.h
 ```
 
 ```bash
-clang-tidy tools/hrcpp.cpp test/*.cpp -- -std=c++17 -Iinclude -DHRCPP_ROOT='"include"'
+clang-tidy tools/*.cpp test/*.cpp -- -std=c++17 -Iinclude -DHRCPP_ROOT='"include"'
 ```

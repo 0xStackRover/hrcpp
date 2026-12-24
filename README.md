@@ -237,10 +237,19 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
 | [User guide](docs/GUIDE.md) | getting started, engine setup, reference, troubleshooting |
 | [Examples](examples/README.md) | one for each way of using hrcpp |
 | [Platform status](docs/PLATFORMS.md) | what is tested, what is not supported |
-| [Architecture](docs/ARCHITECTURE.md) | how a reload works |
+| [Architecture](docs/ARCHITECTURE.md) | diagram and how a reload works |
 | [Decisions](docs/adr/README.md) | why it works that way |
 | [Conventions](docs/CONVENTIONS.md) | rules for the code |
 | [Contributing](CONTRIBUTING.md) | build, test, propose a change |
+
+## To do
+
+- [ ] Try patching on a large engine and measure the delay
+- [ ] Detect changed class layouts (today: restart yourself)
+- [ ] Thread sanitizer run for patching
+- [ ] Attach to a program that is already running
+- [ ] Patching for compiled languages other than C and C++
+- [ ] macOS and Windows
 
 ## License
 
