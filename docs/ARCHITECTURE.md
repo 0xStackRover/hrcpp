@@ -1,0 +1,72 @@
+# Architecture
+
+hrcpp does not interpret anything. It runs a compiler while your program runs,
+and loads the result.
+
+## Two products, one header
+
+| | `hrcpp` command (`tools/hrcpp.cpp`) | `HotReloader` (`include/hrcpp.h`) |
+|---|---|---|
+| Does | rebuilds and restarts a program | swaps code inside a running program |
+| Language | any with a build command | C++ host; module with C functions |
+| State | lost on restart | kept in the host |
+
+The command uses only the file and process helpers of the header.
+
+## A reload
+
+```mermaid
+flowchart LR
+    save([You save a file]) --> scan[Scan: file times and sizes]
+    scan --> compile[Compile changed files, in parallel]
+    compile --> link[Link a new .so]
+    link --> load[dlopen it]
+    load --> hook[onReload]
+    hook --> unload[dlclose the old one]
+    compile -- error --> keep[Old code keeps running]
+    link -- error --> keep
+```
+
+The **host** is your program and owns all long-lived state. The **module** is the
+code in the watched directories, built into one shared library. They share only
+`HR_EXPORT` functions, looked up by name.
+
+## Inside `hrcpp.h`
+
+The code is in this order:
+
+| Part | Functions |
+|---|---|
+| `detail`: files | `list`, `removeTree`, `stampOf`, `hasExtension`, `isBuildTree` |
+| `detail`: processes | `execute`, `invoke`, `parseDependencies` |
+| `detail`: patching (x86-64) | `readSymbols`, `redirect`, `restore` |
+| Settings | `add…`, `set…`, `onReload` |
+| Watching | `scan`, `startScan`, `update`, `build` |
+| Building | `startBuild`, `compileAndLink`, `compileObject`, `link` |
+| Loading | `load`, `swapModule`, `unload` |
+| Patching | `applyPatch` |
+
+## Threads
+
+You call `update()` from one thread. Scanning and compiling run in the
+background, on copies of the settings; only the build touches `m_Cache`, and one
+build runs at a time. Loading, `onReload` and unloading run inside `update()`, on
+your thread, so your code is never swapped while that thread is running it.
+
+## When a file is recompiled
+
+The compiler lists each file's headers (`-MD`). A file is rebuilt when it or one
+of those headers changes, or when the compile options change. A build starts once
+two scans agree, so a half-saved file is not compiled. Changing only link options,
+or rebuilding a library you linked, does not start one: call `build()`.
+
+## Loading
+
+Each build is a new file name in a private temporary directory, so the loader
+never returns a cached copy, and a failed build cannot damage the running one.
+
+With patching, the link takes only recompiled files, and after `dlopen` a jump is
+written over each old function. The jumps are removed again before anything is
+unloaded. Symbols come from the library's ELF symbol table.
+
+Reasons for these choices are in [the decision records](adr/README.md).

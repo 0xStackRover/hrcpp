@@ -1,0 +1,12 @@
+# clang-format 18. See docs/CONVENTIONS.md.
+BasedOnStyle: Microsoft
+Standard: c++11
+ColumnLimit: 120
+NamespaceIndentation: All
+PointerAlignment: Left
+DerivePointerAlignment: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+IndentPPDirectives: BeforeHash
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve

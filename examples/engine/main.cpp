@@ -1,12 +1,14 @@
+// Your own build system builds the module; hrcpp only watches, runs it and loads the result.
 #define HRCPP_IMPLEMENTATION
 #include "hrcpp.h"
 
 #include <thread>
 
-int main(int argc, char** argv)
+int main()
 {
     hrcpp::HotReloader reloader;
-    reloader.addSourceDirectory(argc > 1 ? argv[1] : HRCPP_EXAMPLE_DIR);
+    reloader.addSourceDirectory("game");
+    reloader.setBuildCommand("sh build.sh", "game.so");
     reloader.build();
 
     int frame = 0; // owned by the host, so it survives reloads

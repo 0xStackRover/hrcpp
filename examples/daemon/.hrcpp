@@ -1,0 +1,4 @@
+# Run "hrcpp -d" here, watch .hrcpp.log, and "hrcpp stop" when done.
+watch = .
+build = c++ -std=c++11 -pthread main.cpp -o app
+run = ./app

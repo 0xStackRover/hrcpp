@@ -1,0 +1,21 @@
+# Bugs and portability, not style: clang-format owns style.
+# Switched off:
+#   easily-swappable-parameters, narrowing-conversions, branch-clone: noisy here
+#   no-int-to-ptr, multi-level-implicit-pointer-conversion: patching works on addresses
+#   inefficient-*, enum-size, avoid-endl: micro-optimisations on cold paths
+Checks: >
+  -*,
+  bugprone-*,
+  performance-*,
+  portability-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-branch-clone,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -performance-no-int-to-ptr,
+  -performance-inefficient-string-concatenation,
+  -performance-inefficient-vector-operation,
+  -performance-enum-size,
+  -performance-avoid-endl
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'include/hrcpp\.h'

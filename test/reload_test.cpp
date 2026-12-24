@@ -1,26 +1,10 @@
-#define HRCPP_IMPLEMENTATION
-#include "hrcpp.h"
+#include "support.h"
 
-#include <cstdio>
-#include <cstdlib>
-#include <thread>
-#define MAKE_DIRECTORY(path) mkdir(path, 0700)
+using test::waitForReload;
 
-#define CHECK(x) do { if (!(x)) { std::printf("FAILED line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
-
-static void write(const std::string& path, const std::string& text) { std::ofstream(path) << text; }
-
-static bool waitForReload(hrcpp::HotReloader& reloader)
+static void write(const std::string& path, const std::string& text)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    const std::string previousError = reloader.error();
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        if (reloader.update()) return true;
-        if (reloader.error() != previousError && !reloader.error().empty()) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return false;
+    std::ofstream(path) << text;
 }
 
 int main()
@@ -28,9 +12,9 @@ int main()
     // Spaces in the path check the quoting.
     const std::string root = "hrcpp test dir";
     hrcpp::detail::removeTree(root);
-    MAKE_DIRECTORY(root.c_str());
-    MAKE_DIRECTORY((root + "/src").c_str());
-    MAKE_DIRECTORY((root + "/include").c_str());
+    mkdir(root.c_str(), 0700);
+    mkdir((root + "/src").c_str(), 0700);
+    mkdir((root + "/include").c_str(), 0700);
     write(root + "/include/step.h", "#define STEP 1\n");
     const std::string module = // no hrcpp include: HR_EXPORT comes from the command line
         "#include \"step.h\"\n"
@@ -47,7 +31,10 @@ int main()
         reloader.addIncludeDirectory(HRCPP_ROOT);
 
         int reloads = 0;
-        reloader.onReload([&](hrcpp::HotReloader& r) { ++reloads; CHECK(r.symbol("tick")); });
+        reloader.onReload([&](hrcpp::HotReloader& r) {
+            ++reloads;
+            CHECK(r.symbol("tick"));
+        });
 
         CHECK(reloader.symbol("tick") == nullptr);
         CHECK(reloader.build());

@@ -6,6 +6,11 @@
 // Code to be reloaded marks its entry points with HR_EXPORT and needs no include.
 //
 // Optional: #define HRCPP_COMPILER "g++-14" next to HRCPP_IMPLEMENTATION.
+//
+// Layout: the public class, then behind HRCPP_IMPLEMENTATION:
+//     detail: files, processes, ELF symbols, code patching
+//     HotReloader: settings, watching, building, loading, patching
+// Design decisions are in docs/adr, coding rules in docs/CONVENTIONS.md.
 #ifndef HRCPP_H
 #define HRCPP_H
 
@@ -28,12 +33,30 @@
 
 namespace hrcpp
 {
+    namespace detail
+    {
+        // Enough to notice that a file changed.
+        struct Stamp
+        {
+            std::uint64_t modified; // nanoseconds
+            std::uint64_t size;
+        };
+        inline bool operator==(const Stamp& a, const Stamp& b)
+        {
+            return a.modified == b.modified && a.size == b.size;
+        }
+        inline bool operator!=(const Stamp& a, const Stamp& b)
+        {
+            return !(a == b);
+        }
+    } // namespace detail
+
     // Compiles the watched sources into one shared library and reloads it on change.
     // Use one instance per module, from one thread. Keep long-lived state in the host:
     // globals, pointers and vtables that belong to a module die when it is replaced.
     class HotReloader
     {
-    public:
+      public:
         HotReloader(); // throws if the build directory cannot be created
         ~HotReloader();
         HotReloader(const HotReloader&) = delete;
@@ -63,6 +86,13 @@ namespace hrcpp
         // No other thread may be running module code during update(). Returns false if unsupported.
         bool setPatching(bool enabled);
 
+        // Use your own build (CMake, Ninja, cargo, zig...) instead of compiling here. The command
+        // runs with sh and must write a shared library with C symbols to `library`. For large
+        // projects and other compiled languages. Compile options and patching do not apply.
+        void setBuildCommand(const std::string& command, const std::string& library);
+        // Also watch files with this extension, e.g. ".rs". C and C++ are always watched.
+        void addWatchExtension(const std::string& extension);
+
         // Runs after new code is loaded and before the old code is unloaded.
         void onReload(std::function<void(HotReloader&)> callback);
 
@@ -75,8 +105,7 @@ namespace hrcpp
 
         // nullptr if nothing is loaded or the name is missing. Look up again after every reload.
         void* symbol(const char* name) const;
-        template <typename Signature>
-        Signature* function(const char* name) const
+        template <typename Signature> Signature* function(const char* name) const
         {
             return reinterpret_cast<Signature*>(symbol(name));
         }
@@ -85,16 +114,18 @@ namespace hrcpp
         int compiledFiles() const { return m_Compiled; }     // files the last build had to compile
         const std::string& error() const { return m_Error; } // empty after a successful load
 
-    private:
-        // modification time, size
-        using Stamp = std::pair<std::uint64_t, std::uint64_t>;
-        using Snapshot = std::map<std::string, Stamp>;
-        using Directories = std::vector<std::pair<std::string, bool>>;
+      private:
+        using Snapshot = std::map<std::string, detail::Stamp>; // by path
 
-        struct Result
+        struct SourceDirectory
+        {
+            std::string path;
+            bool recursive;
+        };
+        struct BuildResult
         {
             bool ok;
-            std::string library;
+            std::string library; // empty: nothing to load
             std::string log;
             int compiled;
             bool patch;     // the library holds only the recompiled files
@@ -112,57 +143,92 @@ namespace hrcpp
             std::string flags;
             int created = 0;
         };
-        struct Job
+        struct CompileJob
         {
             std::vector<std::string> compiler;
             Snapshot files;          // as scanned before this build
             std::string flags;       // response file lines shared by compile and link
-            std::string linkOptions;
+            std::string linkOptions; // response file lines for the link only
             std::string directory;
             std::string name;
             unsigned jobs;
             bool patchable;
             bool patch;
         };
+        struct CodeRange // a function or variable of a loaded library
+        {
+            std::uintptr_t address;
+            std::size_t size;
+        };
+        struct LoadedPatch
+        {
+            void* handle;
+            std::string library;
+        };
 
-        static Snapshot scan(const Directories& sources, const std::vector<std::string>& includes);
-        static Result run(const Job& job, Cache& cache);
-        std::future<Result> compile(const Snapshot& files, bool patch);
-        bool load(const Result& result);
+        // Watching
+        static Snapshot scan(const std::vector<SourceDirectory>& sources, const std::vector<std::string>& includes,
+                             const std::string& extensions);
+        void startScan();
+
+        // Building, on a background thread
+        std::future<BuildResult> startBuild(const Snapshot& files, bool patch);
+        std::future<BuildResult> startBuildCommand(const std::string& base);
+        CompileJob makeCompileJob(const Snapshot& files, bool patch) const;
+        std::string compileFlags() const;
+        static BuildResult compileAndLink(const CompileJob& job, Cache& cache);
+        static std::vector<std::pair<std::string, Object*>> findStaleObjects(const CompileJob& job, Cache& cache);
+        static std::string compileObjects(const CompileJob& job,
+                                          const std::vector<std::pair<std::string, Object*>>& stale);
+        static void compileObject(const CompileJob& job, const std::string& source, Object& object, std::string& error);
+        static bool link(const CompileJob& job, const Cache& cache, const std::string& library, std::string& log);
+
+        // Loading, on the caller's thread
+        bool load(const BuildResult& result);
+        bool swapModule(const BuildResult& result);
         bool applyPatch(const std::string& library);
+        void announceReload();
         bool fail(const std::string& message);
+        static void closePatches(std::vector<LoadedPatch>& patches);
         void unload();
 
-        Directories m_SourceDirectories;
+        // Settings
+        std::vector<SourceDirectory> m_SourceDirectories;
         std::vector<std::string> m_IncludeDirectories;
         std::vector<std::string> m_CompileOptions;
         std::vector<std::string> m_LinkOptions;
         unsigned m_Jobs = 0;
         std::string m_Compiler;
+        std::string m_BuildCommand;
+        std::string m_BuildOutput;
+        std::string m_Extensions = " "; // extra ones, space separated
         std::function<void(HotReloader&)> m_OnReload;
+        bool m_Patching = false;
 
+        // What is loaded
         std::string m_BuildDirectory;
         std::string m_LibraryPath;
         void* m_Library = nullptr;
-        bool m_Patching = false;
         bool m_Patchable = false; // the running module accepts patches
-        std::vector<std::pair<void*, std::string>> m_Patches;
-        std::map<std::string, std::vector<std::pair<std::uintptr_t, std::size_t>>> m_Functions; // every copy
-        std::map<std::string, std::pair<std::uintptr_t, std::size_t>> m_Data; // the copy in use
-        std::vector<std::pair<std::uintptr_t, std::string>> m_Overwritten;    // code to put back
+        std::vector<LoadedPatch> m_Patches;
+        std::map<std::string, std::vector<CodeRange>> m_Functions;         // every copy, oldest first
+        std::map<std::string, CodeRange> m_Data;                           // the copy in use
+        std::vector<std::pair<std::uintptr_t, std::string>> m_Overwritten; // code to put back
+
         int m_Builds = 0;
         int m_Version = 0;
         int m_Compiled = 0;
         std::string m_Error;
 
-        Snapshot m_Built;
-        Snapshot m_Seen;
+        // Watching and building
+        Snapshot m_Built; // the files of the last build
+        Snapshot m_Seen;  // the files of the last scan
         std::chrono::steady_clock::time_point m_NextScan;
         std::future<Snapshot> m_Scan;
         Cache m_Cache;
-        std::future<Result> m_Pending;
+        std::future<BuildResult> m_Pending;
     };
-}
+} // namespace hrcpp
 #endif // HRCPP_H
 
 #if defined(HRCPP_IMPLEMENTATION) && !defined(HRCPP_IMPLEMENTATION_DONE)
@@ -170,6 +236,7 @@ namespace hrcpp
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -207,19 +274,20 @@ namespace hrcpp
         {
             std::string path;
             bool directory;
-            std::uint64_t time;
-            std::uint64_t size;
+            Stamp stamp;
         };
 
         inline std::string normalize(std::string path) // drop trailing slashes
         {
-            while (path.size() > 1 && path[path.size() - 1] == '/') path.erase(path.size() - 1);
+            while (path.size() > 1 && path[path.size() - 1] == '/')
+                path.erase(path.size() - 1);
             return path;
         }
 
-        inline std::uint64_t modified(const struct stat& info)
+        inline Stamp stampFrom(const struct stat& info)
         {
-            return std::uint64_t(info.st_mtim.tv_sec) * 1000000000u + std::uint64_t(info.st_mtim.tv_nsec);
+            const std::uint64_t seconds = std::uint64_t(info.st_mtim.tv_sec);
+            return {seconds * 1000000000u + std::uint64_t(info.st_mtim.tv_nsec), std::uint64_t(info.st_size)};
         }
 
         inline std::vector<Entry> list(const std::string& directory)
@@ -236,9 +304,7 @@ namespace hrcpp
                 if (lstat(path.c_str(), &info) != 0) continue; // vanished mid-scan
                 // Follow links to files but not to directories, which can loop.
                 if (S_ISLNK(info.st_mode) && (stat(path.c_str(), &info) != 0 || S_ISDIR(info.st_mode))) continue;
-                entries.push_back({path, S_ISDIR(info.st_mode),
-                    modified(info),
-                    std::uint64_t(info.st_size)});
+                entries.push_back({path, S_ISDIR(info.st_mode), stampFrom(info)});
             }
             closedir(handle);
             return entries;
@@ -253,11 +319,23 @@ namespace hrcpp
             return name;
         }
 
+        // Removes links themselves, never what they point to.
         inline void removeTree(const std::string& directory)
         {
-            for (const Entry& entry : list(directory))
-                if (entry.directory) removeTree(entry.path);
-                else std::remove(entry.path.c_str());
+            DIR* handle = opendir(directory.c_str());
+            if (!handle) return;
+            while (dirent* item = readdir(handle))
+            {
+                const std::string name = item->d_name;
+                if (name == "." || name == "..") continue;
+                const std::string path = directory + "/" + name;
+                struct stat info;
+                if (lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode))
+                    removeTree(path);
+                else
+                    std::remove(path.c_str());
+            }
+            closedir(handle);
             rmdir(directory.c_str());
         }
 
@@ -279,8 +357,27 @@ namespace hrcpp
             return std::string(list).find(" " + path.substr(dot) + " ") != std::string::npos;
         }
 
-        inline bool isSource(const std::string& path) { return hasExtension(path, " .cpp .cc .cxx "); }
-        inline bool isHeader(const std::string& path) { return hasExtension(path, " .h .hpp .hh .hxx .inl .ipp "); }
+        // "rs" and ".rs" both mean the extension ".rs".
+        inline std::string withDot(const std::string& extension)
+        {
+            return extension.empty() || extension[0] == '.' ? extension : "." + extension;
+        }
+
+        // Build trees hold generated sources, which would retrigger the build.
+        inline bool isBuildTree(const std::string& directory)
+        {
+            return access((directory + "/CMakeCache.txt").c_str(), F_OK) == 0 ||
+                   access((directory + "/CACHEDIR.TAG").c_str(), F_OK) == 0; // e.g. cargo's target/
+        }
+
+        inline bool isSource(const std::string& path)
+        {
+            return hasExtension(path, " .cpp .cc .cxx ");
+        }
+        inline bool isHeader(const std::string& path)
+        {
+            return hasExtension(path, " .h .hpp .hh .hxx .inl .ipp ");
+        }
 
         inline void erase(std::vector<std::string>& values, const std::string& value)
         {
@@ -288,12 +385,11 @@ namespace hrcpp
                 if (values[i] == value) values.erase(values.begin() + i);
         }
 
-        // Modules are built with the host's C++ standard, so shared types keep one layout.
-        inline bool stampOf(const std::string& path, std::pair<std::uint64_t, std::uint64_t>& stamp)
+        inline bool stampOf(const std::string& path, Stamp& stamp)
         {
             struct stat info;
             if (stat(path.c_str(), &info) != 0) return false;
-            stamp = {modified(info), std::uint64_t(info.st_size)};
+            stamp = stampFrom(info);
             return true;
         }
 
@@ -314,28 +410,33 @@ namespace hrcpp
             {
                 const char c = i < rule.size() ? rule[i] : '\n';
                 const char next = i + 1 < rule.size() ? rule[i + 1] : '\0';
-                if (c == '\\' && (next == ' ' || next == '#')) word += rule[++i];
-                else if (c == '$' && next == '$') word += rule[++i];
-                else if (c == '\\' && next == '\n') continue;
+                if (c == '\\' && (next == ' ' || next == '#'))
+                    word += rule[++i];
+                else if (c == '$' && next == '$')
+                    word += rule[++i];
+                else if (c == '\\' && next == '\n')
+                    continue;
                 else if (c == ' ' || c == '\n')
                 {
                     if (word.empty()) continue;
-                    if (pastTarget) paths.push_back(word);
-                    else pastTarget = word[word.size() - 1] == ':';
+                    if (pastTarget)
+                        paths.push_back(word);
+                    else
+                        pastTarget = word[word.size() - 1] == ':';
                     word.clear();
                 }
-                else word += c;
+                else
+                    word += c;
             }
             return paths;
         }
 
-        // Runs "compiler... @response" with output in log. No shell, so no quoting.
-        inline bool invoke(const std::vector<std::string>& compiler, const std::string& response, const std::string& log)
+        // Runs a program with its output in log, and waits for it.
+        inline bool execute(std::vector<std::string> words, const std::string& log)
         {
-            std::vector<std::string> words = compiler;
-            words.push_back("@" + response);
             std::vector<char*> argv;
-            for (std::string& word : words) argv.push_back(&word[0]);
+            for (std::string& word : words)
+                argv.push_back(&word[0]);
             argv.push_back(nullptr);
 
             posix_spawn_file_actions_t actions;
@@ -351,7 +452,8 @@ namespace hrcpp
                 return false;
             }
             int status = 0;
-            if (waitpid(child, &status, 0) != child) return false;
+            while (waitpid(child, &status, 0) != child)
+                if (errno != EINTR) return false; // the host's own signals must not fail a build
             return WIFEXITED(status) && WEXITSTATUS(status) == 0;
         }
 
@@ -362,7 +464,7 @@ namespace hrcpp
             std::uint64_t value;
             std::uint64_t size;
             bool function;
-            bool writable;   // data that a constructor could overwrite
+            bool writable; // data that a constructor could overwrite
         };
 
         // Defined functions and global data of a library this process just linked.
@@ -397,7 +499,8 @@ namespace hrcpp
                     {
                         // Local functions only from our sources, never the C runtime's own.
                         if (local && !isSource(source)) continue;
-                        symbols.push_back({local ? source + "\n" + name : name, symbol.st_value, symbol.st_size, true, false});
+                        symbols.push_back(
+                            {local ? source + "\n" + name : name, symbol.st_value, symbol.st_size, true, false});
                     }
                     else if (type == STT_OBJECT && !local)
                     {
@@ -446,21 +549,30 @@ namespace hrcpp
         // Before unloading anything: no library may still jump into another.
         inline void restore(Overwritten& undo)
         {
-            for (std::size_t i = undo.size(); i-- > 0;) writeCode(undo[i].first, undo[i].second.data(), undo[i].second.size());
+            for (std::size_t i = undo.size(); i-- > 0;)
+                writeCode(undo[i].first, undo[i].second.data(), undo[i].second.size());
             undo.clear();
         }
 #endif
 
+        // No shell, so no quoting.
+        inline bool invoke(std::vector<std::string> compiler, const std::string& response, const std::string& log)
+        {
+            compiler.push_back("@" + response);
+            return execute(compiler, log);
+        }
+
+        // Modules are built with the host's C++ standard, so shared types keep one layout.
         inline const char* standardFlag()
         {
-            return __cplusplus > 202302L ? "-std=c++2c"
-                 : __cplusplus > 202002L ? "-std=c++2b" // c++23, also known to older compilers
-                 : __cplusplus > 201703L ? "-std=c++20"
-                 : __cplusplus > 201402L ? "-std=c++17"
-                 : __cplusplus > 201103L ? "-std=c++14"
-                                         : "-std=c++11";
+            return __cplusplus > 202302L   ? "-std=c++2c"
+                   : __cplusplus > 202002L ? "-std=c++2b" // c++23, also known to older compilers
+                   : __cplusplus > 201703L ? "-std=c++20"
+                   : __cplusplus > 201402L ? "-std=c++17"
+                   : __cplusplus > 201103L ? "-std=c++14"
+                                           : "-std=c++11";
         }
-    }
+    } // namespace detail
 
     HotReloader::HotReloader() : m_Compiler(HRCPP_COMPILER), m_BuildDirectory(detail::makeBuildDirectory()) {}
 
@@ -470,22 +582,6 @@ namespace hrcpp
         if (m_Pending.valid()) m_Pending.wait();
         unload();
         detail::removeTree(m_BuildDirectory);
-    }
-
-    // The module first: its destructors may run code that lives in a patch.
-    void HotReloader::unload()
-    {
-#ifdef __x86_64__
-        detail::restore(m_Overwritten);
-#endif
-        if (m_Library) dlclose(m_Library);
-        m_Library = nullptr;
-        for (std::size_t i = m_Patches.size(); i-- > 0;)
-        {
-            dlclose(m_Patches[i].first);
-            std::remove(m_Patches[i].second.c_str());
-        }
-        m_Patches.clear();
     }
 
     bool HotReloader::setPatching(bool enabled)
@@ -498,62 +594,182 @@ namespace hrcpp
 #endif
     }
 
+    // ---- Settings -----------------------------------------------------------------------------
+
     void HotReloader::addSourceDirectory(const std::string& directory, bool recursive)
     {
-        m_SourceDirectories.emplace_back(detail::normalize(directory), recursive);
+        m_SourceDirectories.push_back({detail::normalize(directory), recursive});
     }
 
     void HotReloader::removeSourceDirectory(const std::string& directory)
     {
         const std::string wanted = detail::normalize(directory);
         for (std::size_t i = m_SourceDirectories.size(); i-- > 0;)
-            if (m_SourceDirectories[i].first == wanted) m_SourceDirectories.erase(m_SourceDirectories.begin() + i);
+            if (m_SourceDirectories[i].path == wanted) m_SourceDirectories.erase(m_SourceDirectories.begin() + i);
     }
 
-    void HotReloader::addIncludeDirectory(const std::string& d) { m_IncludeDirectories.push_back(detail::normalize(d)); }
-    void HotReloader::removeIncludeDirectory(const std::string& d) { detail::erase(m_IncludeDirectories, detail::normalize(d)); }
-    void HotReloader::addCompileOption(const std::string& option) { m_CompileOptions.push_back(option); }
-    void HotReloader::removeCompileOption(const std::string& option) { detail::erase(m_CompileOptions, option); }
-    void HotReloader::addLinkOption(const std::string& option) { m_LinkOptions.push_back(option); }
-    void HotReloader::removeLinkOption(const std::string& option) { detail::erase(m_LinkOptions, option); }
-    void HotReloader::setJobs(unsigned jobs) { m_Jobs = jobs; }
-    void HotReloader::setCompiler(const std::string& compiler) { m_Compiler = compiler; }
-    void HotReloader::onReload(std::function<void(HotReloader&)> callback) { m_OnReload = std::move(callback); }
+    void HotReloader::addIncludeDirectory(const std::string& d)
+    {
+        m_IncludeDirectories.push_back(detail::normalize(d));
+    }
+    void HotReloader::removeIncludeDirectory(const std::string& d)
+    {
+        detail::erase(m_IncludeDirectories, detail::normalize(d));
+    }
+    void HotReloader::addCompileOption(const std::string& option)
+    {
+        m_CompileOptions.push_back(option);
+    }
+    void HotReloader::removeCompileOption(const std::string& option)
+    {
+        detail::erase(m_CompileOptions, option);
+    }
+    void HotReloader::addLinkOption(const std::string& option)
+    {
+        m_LinkOptions.push_back(option);
+    }
+    void HotReloader::removeLinkOption(const std::string& option)
+    {
+        detail::erase(m_LinkOptions, option);
+    }
+    void HotReloader::setJobs(unsigned jobs)
+    {
+        m_Jobs = jobs;
+    }
+    void HotReloader::setCompiler(const std::string& compiler)
+    {
+        m_Compiler = compiler;
+    }
+    void HotReloader::setBuildCommand(const std::string& command, const std::string& library)
+    {
+        m_BuildCommand = command;
+        m_BuildOutput = library;
+    }
+    void HotReloader::addWatchExtension(const std::string& extension)
+    {
+        m_Extensions += detail::withDot(extension) + " ";
+    }
+    void HotReloader::onReload(std::function<void(HotReloader&)> callback)
+    {
+        m_OnReload = std::move(callback);
+    }
+
+    // ---- Watching -----------------------------------------------------------------------------
 
     // shortcut: polls every file's time and size; use inotify if scanning costs too much CPU.
-    HotReloader::Snapshot HotReloader::scan(const Directories& sources, const std::vector<std::string>& includes)
+    HotReloader::Snapshot HotReloader::scan(const std::vector<SourceDirectory>& sources,
+                                            const std::vector<std::string>& includes, const std::string& extensions)
     {
-        Snapshot files;
-        std::vector<std::pair<std::string, int>> pending; // directory, mode
-        enum { Recursive = 1, HeadersOnly = 2 };
-        for (const auto& source : sources) pending.emplace_back(source.first, source.second ? Recursive : 0);
-        for (const auto& include : includes) pending.emplace_back(include, Recursive | HeadersOnly);
+        struct Pending
+        {
+            std::string path;
+            bool recursive;
+            bool headersOnly;
+        };
+        std::vector<Pending> pending;
+        for (const SourceDirectory& source : sources)
+            pending.push_back({source.path, source.recursive, false});
+        for (const std::string& include : includes)
+            pending.push_back({include, true, true});
 
+        Snapshot files;
         while (!pending.empty())
         {
-            const std::pair<std::string, int> current = pending.back();
+            const Pending current = pending.back();
             pending.pop_back();
-            for (const detail::Entry& entry : detail::list(current.first))
+            for (const detail::Entry& entry : detail::list(current.path))
             {
                 if (entry.directory)
                 {
-                    if (current.second & Recursive) pending.emplace_back(entry.path, current.second);
+                    if (current.recursive && !detail::isBuildTree(entry.path))
+                        pending.push_back({entry.path, true, current.headersOnly});
+                    continue;
                 }
-                else if (detail::isHeader(entry.path) || (!(current.second & HeadersOnly) && detail::isSource(entry.path)))
-                    files[entry.path] = {entry.time, entry.size};
+                const bool source = !current.headersOnly && (detail::isSource(entry.path) ||
+                                                             detail::hasExtension(entry.path, extensions.c_str()));
+                if (source || detail::isHeader(entry.path)) files[entry.path] = entry.stamp;
             }
         }
         return files;
     }
 
-    std::future<HotReloader::Result> HotReloader::compile(const Snapshot& files, bool patch)
+    // Off the caller's thread: a big tree must not stall a frame.
+    void HotReloader::startScan()
+    {
+        const std::vector<SourceDirectory> sources = m_SourceDirectories;
+        const std::vector<std::string> includes = m_IncludeDirectories;
+        const std::string extensions = m_Extensions;
+        m_Scan = std::async(std::launch::async,
+                            [sources, includes, extensions]() { return scan(sources, includes, extensions); });
+    }
+
+    bool HotReloader::update()
+    {
+        if (m_Pending.valid())
+        {
+            if (m_Pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+            return load(m_Pending.get());
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (!m_Scan.valid())
+        {
+            if (now >= m_NextScan) startScan();
+            return false;
+        }
+        if (m_Scan.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+
+        Snapshot files = m_Scan.get();
+        m_NextScan = now + std::chrono::milliseconds(100);
+        // Build only once two scans agree, so a half-saved file is not compiled.
+        const bool stable = files == m_Seen;
+        m_Seen = std::move(files);
+        if (stable && m_Seen != m_Built) m_Pending = startBuild(m_Seen, true);
+        return false;
+    }
+
+    bool HotReloader::build()
+    {
+        if (m_Scan.valid()) m_Scan.get();
+        if (m_Pending.valid()) m_Pending.get(); // outdated, rebuild from what is on disk now
+        m_Seen = scan(m_SourceDirectories, m_IncludeDirectories, m_Extensions);
+        return load(startBuild(m_Seen, false).get());
+    }
+
+    // ---- Building -----------------------------------------------------------------------------
+
+    std::future<HotReloader::BuildResult> HotReloader::startBuild(const Snapshot& files, bool patch)
     {
         m_Built = files;
-        Job job;
-        std::istringstream words(m_Compiler);
-        for (std::string word; words >> word;) job.compiler.push_back(word);
-        if (job.compiler.empty()) job.compiler.push_back(HRCPP_COMPILER);
+        const std::string name = "module" + std::to_string(++m_Builds);
+        if (!m_BuildCommand.empty()) return startBuildCommand(m_BuildDirectory + "/" + name);
 
+        CompileJob job = makeCompileJob(files, patch);
+        job.name = name;
+        Cache* cache = &m_Cache;
+        return std::async(std::launch::async, [job, cache]() { return compileAndLink(job, *cache); });
+    }
+
+    std::future<HotReloader::BuildResult> HotReloader::startBuildCommand(const std::string& base)
+    {
+        const std::string command = m_BuildCommand, output = m_BuildOutput;
+        return std::async(std::launch::async, [base, command, output]() -> BuildResult {
+            const std::string library = base + ".so", log = base + ".log";
+            const bool built = detail::execute({"/bin/sh", "-c", command}, log);
+            const std::string messages = detail::readFile(log);
+            std::remove(log.c_str());
+            if (!built) return {false, library, messages, 0, false, false};
+
+            // A copy under a new name: the loader would hand back the old library for the same file.
+            std::ifstream from(output, std::ios::binary);
+            if (!from || !(std::ofstream(library, std::ios::binary) << from.rdbuf()))
+                return {false, library, "the build command did not produce " + output, 0, false, false};
+            return {true, library, "", 0, false, false};
+        });
+    }
+
+    std::string HotReloader::compileFlags() const
+    {
         std::ostringstream flags;
         flags << detail::standardFlag() << "\n-g -fPIC\n";
 #ifndef __clang__
@@ -561,135 +777,193 @@ namespace hrcpp
         if (m_Compiler.find("clang") == std::string::npos) flags << "-fno-gnu-unique\n";
 #endif
         flags << detail::quote("-DHR_EXPORT=extern \"C\" __attribute__((visibility(\"default\")))") << '\n';
-        for (const std::string& directory : m_IncludeDirectories) flags << "-I" << detail::quote(directory) << '\n';
-        for (const std::string& option : m_CompileOptions) flags << option << '\n';
+        for (const std::string& directory : m_IncludeDirectories)
+            flags << "-I" << detail::quote(directory) << '\n';
+        for (const std::string& option : m_CompileOptions)
+            flags << option << '\n';
         // Last, to win over the options: room for a jump, and no calls that bypass it.
-        if (m_Patching) flags << "-fpatchable-function-entry=16\n-fno-inline\n-fsemantic-interposition\n";
-        job.patchable = m_Patching;
-        job.patch = patch && m_Patching && m_Patchable;
-        job.flags = flags.str();
-
-        std::ostringstream linkOptions;
-        for (const std::string& option : m_LinkOptions) linkOptions << option << '\n';
-        job.linkOptions = linkOptions.str();
-
-        job.files = files;
-
-        job.directory = m_BuildDirectory;
-        job.name = "module" + std::to_string(++m_Builds);
-        job.jobs = m_Jobs ? m_Jobs : std::max(1u, std::thread::hardware_concurrency());
-
-        Cache* cache = &m_Cache;
-        return std::async(std::launch::async, [job, cache]() { return run(job, *cache); });
+        if (m_Patching)
+        {
+            flags << "-fpatchable-function-entry=16\n-fno-inline\n";
+            // Clang before 11 has no such flag, and keeps calls interposable anyway.
+#if !defined(__clang__) || __clang_major__ >= 11
+            flags << "-fsemantic-interposition\n";
+#endif
+        }
+        return flags.str();
     }
 
-    HotReloader::Result HotReloader::run(const Job& job, Cache& cache)
+    HotReloader::CompileJob HotReloader::makeCompileJob(const Snapshot& files, bool patch) const
     {
-        const std::string base = job.directory + "/" + job.name;
-        const std::string library = base + ".so";
-        std::vector<std::string> sources;
-        for (const auto& file : job.files)
-            if (detail::isSource(file.first)) sources.push_back(file.first);
-        if (sources.empty()) return {false, library, "no source files found", 0, job.patch, job.patchable};
+        CompileJob job;
+        std::istringstream words(m_Compiler);
+        for (std::string word; words >> word;)
+            job.compiler.push_back(word);
+        if (job.compiler.empty()) job.compiler.push_back(HRCPP_COMPILER);
 
+        job.files = files;
+        job.flags = compileFlags();
+        for (const std::string& option : m_LinkOptions)
+            job.linkOptions += option + '\n';
+        job.directory = m_BuildDirectory;
+        job.jobs = m_Jobs ? m_Jobs : std::max(1u, std::thread::hardware_concurrency());
+        job.patchable = m_Patching;
+        job.patch = patch && m_Patching && m_Patchable;
+        return job;
+    }
+
+    HotReloader::BuildResult HotReloader::compileAndLink(const CompileJob& job, Cache& cache)
+    {
+        BuildResult result = {false, job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable};
+        const std::vector<std::pair<std::string, Object*>> stale = findStaleObjects(job, cache);
+        if (cache.objects.empty())
+        {
+            result.log = "no source files found";
+            return result;
+        }
+        result.compiled = static_cast<int>(stale.size());
+        result.log = compileObjects(job, stale);
+        if (!result.log.empty()) return result;
+
+        if (job.patch)
+        {
+            bool anythingNew = false;
+            for (const auto& object : cache.objects)
+                anythingNew = anythingNew || !object.second.loaded;
+            if (!anythingNew)
+            {
+                result.ok = true;
+                result.library.clear();
+                return result;
+            }
+        }
+        result.ok = link(job, cache, result.library, result.log);
+        return result;
+    }
+
+    // Keeps the cache in step with the sources, and returns those that must be compiled.
+    std::vector<std::pair<std::string, HotReloader::Object*>> HotReloader::findStaleObjects(const CompileJob& job,
+                                                                                            Cache& cache)
+    {
         const std::string flags = job.compiler.back() + '\n' + job.flags;
         if (cache.flags != flags) cache.objects.clear();
         cache.flags = flags;
 
         std::map<std::string, Object> objects; // drops the objects of deleted sources
-        std::vector<std::pair<std::string, Object*>> stale;
-        for (const std::string& source : sources)
+        for (const auto& file : job.files)
         {
-            Object& object = objects[source] = cache.objects[source];
+            if (!detail::isSource(file.first)) continue;
+            Object& object = objects[file.first] = cache.objects[file.first];
             if (object.path.empty()) object.path = job.directory + "/object" + std::to_string(++cache.created) + ".o";
+        }
+        cache.objects.swap(objects);
+
+        std::vector<std::pair<std::string, Object*>> stale;
+        for (auto& entry : cache.objects)
+        {
+            Object& object = entry.second;
             bool changed = object.dependencies.empty();
             for (const auto& dependency : object.dependencies)
             {
-                Stamp now;
+                detail::Stamp now;
                 changed = changed || !detail::stampOf(dependency.first, now) || now != dependency.second;
             }
-            if (changed) stale.emplace_back(source, &object);
+            if (changed) stale.emplace_back(entry.first, &object);
         }
+        return stale;
+    }
 
+    // In parallel; returns the compiler's messages for the files that failed.
+    std::string HotReloader::compileObjects(const CompileJob& job,
+                                            const std::vector<std::pair<std::string, Object*>>& stale)
+    {
         std::vector<std::string> errors(stale.size());
         std::atomic<std::size_t> next(0);
         auto work = [&]() {
             for (std::size_t i; (i = next++) < stale.size();)
-            {
-                Object& object = *stale[i].second;
-                const std::string response = object.path + ".rsp";
-                const std::string log = object.path + ".log";
-                const std::string rule = object.path + ".d";
-                std::ofstream(response) << job.flags << "-c\n-MD\n-MF " << detail::quote(rule) << "\n-o "
-                                        << detail::quote(object.path) << '\n' << detail::quote(stale[i].first) << '\n';
-                Stamp start; // the file system's own clock
-                const bool started = detail::stampOf(response, start);
-                object.dependencies.clear();
-                object.loaded = false;
-                if (!detail::invoke(job.compiler, response, log))
-                {
-                    errors[i] = detail::readFile(log);
-                    continue;
-                }
-                for (const std::string& path : detail::parseDependencies(detail::readFile(rule)))
-                {
-                    // Watched files keep their pre-build stamp, so a later edit shows next time.
-                    const auto watched = job.files.find(path);
-                    if (watched != job.files.end())
-                    {
-                        object.dependencies[path] = watched->second;
-                        continue;
-                    }
-                    Stamp stamp;
-                    // Unwatched and edited while compiling: forget everything, so it is compiled again.
-                    if (!started || !detail::stampOf(path, stamp) || stamp.first >= start.first)
-                    {
-                        object.dependencies.clear();
-                        break;
-                    }
-                    object.dependencies[path] = stamp;
-                }
-            }
+                compileObject(job, stale[i].first, *stale[i].second, errors[i]);
         };
         std::vector<std::thread> threads;
-        for (std::size_t i = 1; i < std::min<std::size_t>(job.jobs, stale.size()); ++i) threads.emplace_back(work);
+        for (std::size_t i = 1; i < std::min<std::size_t>(job.jobs, stale.size()); ++i)
+            threads.emplace_back(work);
         work();
-        for (std::thread& thread : threads) thread.join();
-        cache.objects.swap(objects);
+        for (std::thread& thread : threads)
+            thread.join();
 
-        const int compiled = static_cast<int>(stale.size());
         std::string failures;
-        for (const std::string& error : errors) failures += error;
-        if (!failures.empty()) return {false, library, failures, compiled, job.patch, job.patchable};
+        for (const std::string& error : errors)
+            failures += error;
+        return failures;
+    }
 
-        const std::string response = base + ".rsp";
-        const std::string log = base + ".log";
+    void HotReloader::compileObject(const CompileJob& job, const std::string& source, Object& object,
+                                    std::string& error)
+    {
+        const std::string response = object.path + ".rsp";
+        const std::string log = object.path + ".log";
+        const std::string rule = object.path + ".d";
+        std::ofstream(response) << job.flags << "-c\n-MD\n-MF " << detail::quote(rule) << "\n-o "
+                                << detail::quote(object.path) << '\n'
+                                << detail::quote(source) << '\n';
+        detail::Stamp start = {0, 0}; // the file system's own clock
+        const bool started = detail::stampOf(response, start);
+        object.dependencies.clear();
+        object.loaded = false;
+        if (!detail::invoke(job.compiler, response, log))
+        {
+            error = detail::readFile(log);
+            return;
+        }
+        for (const std::string& path : detail::parseDependencies(detail::readFile(rule)))
+        {
+            // Watched files keep their pre-build stamp, so a later edit shows next time.
+            const auto watched = job.files.find(path);
+            if (watched != job.files.end())
+            {
+                object.dependencies[path] = watched->second;
+                continue;
+            }
+            detail::Stamp stamp;
+            // Unwatched and edited while compiling: forget everything, so it is compiled again.
+            if (!started || !detail::stampOf(path, stamp) || stamp.modified >= start.modified)
+            {
+                object.dependencies.clear();
+                return;
+            }
+            object.dependencies[path] = stamp;
+        }
+    }
+
+    bool HotReloader::link(const CompileJob& job, const Cache& cache, const std::string& library, std::string& log)
+    {
+        const std::string response = job.directory + "/" + job.name + ".rsp";
+        const std::string output = job.directory + "/" + job.name + ".log";
         {
             std::ofstream arguments(response);
             arguments << job.flags << "-shared\n-o " << detail::quote(library) << '\n';
-            // A patch holds what is not running yet; the module binds its own calls to itself.
-            std::size_t linked = 0;
-            for (const std::string& source : sources)
-            {
-                if (job.patch && cache.objects[source].loaded) continue;
-                arguments << detail::quote(cache.objects[source].path) << '\n';
-                ++linked;
-            }
+            // A patch holds only what is not running yet.
+            for (const auto& object : cache.objects)
+                if (!job.patch || !object.second.loaded) arguments << detail::quote(object.second.path) << '\n';
             if (job.patch)
             {
-                if (!linked) return {true, "", "", compiled, true, true};
                 // A patch's constructors run on the module's globals; do not destroy those twice.
                 const std::string atexit = job.directory + "/atexit.cpp";
                 std::ofstream(atexit) << "extern \"C\" __attribute__((visibility(\"hidden\"))) int "
                                          "__wrap___cxa_atexit(void (*)(void*), void*, void*) { return 0; }\n";
                 arguments << detail::quote(atexit) << "\n-Wl,--wrap=__cxa_atexit\n";
             }
-            else if (job.patchable) arguments << "-Wl,-Bsymbolic\n";
+            else if (job.patchable)
+                arguments << "-Wl,-Bsymbolic\n"; // the module binds its calls to itself
             arguments << job.linkOptions;
         }
-        const bool ok = detail::invoke(job.compiler, response, log);
-        return {ok, library, detail::readFile(log), compiled, job.patch, job.patchable};
+        const bool ok = detail::invoke(job.compiler, response, output);
+        log = detail::readFile(output);
+        std::remove(response.c_str()); // one per build: they would pile up
+        std::remove(output.c_str());
+        return ok;
     }
+
+    // ---- Loading ------------------------------------------------------------------------------
 
     bool HotReloader::fail(const std::string& message)
     {
@@ -697,6 +971,106 @@ namespace hrcpp
         std::fprintf(stderr, "[hrcpp] %s\n", m_Error.c_str());
         return false;
     }
+
+    void HotReloader::announceReload()
+    {
+        ++m_Version;
+        m_Error.clear();
+        if (m_OnReload) m_OnReload(*this);
+    }
+
+    bool HotReloader::load(const BuildResult& result)
+    {
+        m_Compiled = result.compiled;
+        if (!result.ok) return fail("compile failed:\n" + result.log);
+        if (result.library.empty()) // e.g. a file was deleted: nothing to redirect
+        {
+            m_Error.clear();
+            return false;
+        }
+        if (result.patch ? !applyPatch(result.library) : !swapModule(result)) return false;
+        for (auto& object : m_Cache.objects)
+            object.second.loaded = true;
+        if (result.patch) announceReload(); // swapModule() announces while the old code is still loaded
+        return true;
+    }
+
+    bool HotReloader::swapModule(const BuildResult& result)
+    {
+        void* library = dlopen(result.library.c_str(), RTLD_NOW | (result.patchable ? RTLD_GLOBAL : RTLD_LOCAL));
+        if (!library)
+        {
+            const std::string reason = dlerror();
+            std::remove(result.library.c_str());
+            return fail(reason);
+        }
+
+        void* const previous = m_Library;
+        const std::string previousPath = m_LibraryPath;
+        std::vector<LoadedPatch> previousPatches;
+        previousPatches.swap(m_Patches);
+        std::vector<std::pair<std::uintptr_t, std::string>> previousOverwritten;
+        previousOverwritten.swap(m_Overwritten); // old code stays patched while onReload runs
+
+        m_Library = library;
+        m_LibraryPath = result.library;
+        m_Patchable = result.patchable;
+        m_Functions.clear();
+        m_Data.clear();
+#ifdef __x86_64__
+        if (m_Patchable)
+        {
+            const std::uintptr_t base = detail::loadAddress(library);
+            for (const detail::Symbol& symbol : detail::readSymbols(result.library))
+                if (symbol.function)
+                    m_Functions[symbol.key].push_back({base + symbol.value, symbol.size});
+                else
+                    m_Data.insert({symbol.key, {base + symbol.value, symbol.size}});
+        }
+#endif
+        announceReload();
+#ifdef __x86_64__
+        detail::restore(previousOverwritten);
+#endif
+        if (previous)
+        {
+            dlclose(previous);
+            std::remove(previousPath.c_str());
+        }
+        closePatches(previousPatches);
+        return true;
+    }
+
+    void HotReloader::closePatches(std::vector<LoadedPatch>& patches)
+    {
+        for (std::size_t i = patches.size(); i-- > 0;) // newest first
+        {
+            dlclose(patches[i].handle);
+            std::remove(patches[i].library.c_str());
+        }
+        patches.clear();
+    }
+
+    // The module first: its destructors may run code that lives in a patch.
+    void HotReloader::unload()
+    {
+#ifdef __x86_64__
+        detail::restore(m_Overwritten);
+#endif
+        if (m_Library) dlclose(m_Library);
+        m_Library = nullptr;
+        closePatches(m_Patches);
+    }
+
+    void* HotReloader::symbol(const char* name) const
+    {
+        void* found = m_Library ? dlsym(m_Library, name) : nullptr;
+        for (std::size_t i = m_Patches.size(); !found && i-- > 0;) // names added by a patch
+            found = dlsym(m_Patches[i].handle, name);
+        return found;
+    }
+
+    // ---- Patching -----------------------------------------------------------------------------
 
     bool HotReloader::applyPatch(const std::string& library)
     {
@@ -711,18 +1085,19 @@ namespace hrcpp
             if (symbol.function) continue;
             const auto current = m_Data.find(symbol.key);
             if (current == m_Data.end()) continue;
-            if (current->second.second != symbol.size)
+            const CodeRange& variable = current->second;
+            if (variable.size != symbol.size)
                 return fail("cannot patch: " + symbol.key + " changed size; call build() to restart the module");
             if (symbol.writable)
-                saved.emplace_back(current->second.first,
-                    std::string(reinterpret_cast<const char*>(current->second.first), current->second.second));
+                saved.emplace_back(variable.address,
+                                   std::string(reinterpret_cast<const char*>(variable.address), variable.size));
         }
 
         void* handle = dlopen(library.c_str(), RTLD_NOW | RTLD_GLOBAL);
         if (!handle) return fail(dlerror());
         for (const auto& value : saved)
             std::memcpy(reinterpret_cast<void*>(value.first), value.second.data(), value.second.size());
-        m_Patches.emplace_back(handle, library);
+        m_Patches.push_back({handle, library});
 
         // The symbol table only has file names, so statics of same-named files are ambiguous.
         std::map<std::string, int> names;
@@ -741,9 +1116,9 @@ namespace hrcpp
             }
             const std::size_t separator = symbol.key.find('\n');
             if (separator != std::string::npos && names[symbol.key.substr(0, separator)] > 1) continue;
-            for (const auto& copy : m_Functions[symbol.key])
-                ok = detail::redirect(copy.first, copy.second, address, m_Overwritten) && ok;
-            m_Functions[symbol.key].emplace_back(address, symbol.size);
+            for (const CodeRange& copy : m_Functions[symbol.key])
+                ok = detail::redirect(copy.address, copy.size, address, m_Overwritten) && ok;
+            m_Functions[symbol.key].push_back({address, symbol.size});
         }
         return ok || fail("cannot patch: the system does not allow writable code");
 #else
@@ -751,116 +1126,5 @@ namespace hrcpp
         return fail("patching needs x86-64");
 #endif
     }
-
-    bool HotReloader::load(const Result& result)
-    {
-        m_Compiled = result.compiled;
-        if (!result.ok) return fail("compile failed:\n" + result.log);
-        if (result.patch)
-        {
-            if (result.library.empty()) // e.g. a file was deleted: nothing to redirect
-            {
-                m_Error.clear();
-                return false;
-            }
-            if (!applyPatch(result.library)) return false;
-        }
-        else
-        {
-            void* library = dlopen(result.library.c_str(), RTLD_NOW | (result.patchable ? RTLD_GLOBAL : RTLD_LOCAL));
-            if (!library) return fail(dlerror());
-
-            void* previous = m_Library;
-            const std::string previousPath = m_LibraryPath;
-            std::vector<std::pair<void*, std::string>> previousPatches;
-            previousPatches.swap(m_Patches);
-            std::vector<std::pair<std::uintptr_t, std::string>> previousOverwritten;
-            previousOverwritten.swap(m_Overwritten); // old code stays patched while onReload runs
-            m_Library = library;
-            m_LibraryPath = result.library;
-            m_Patchable = result.patchable;
-            m_Functions.clear();
-            m_Data.clear();
-#ifdef __x86_64__
-            if (m_Patchable)
-            {
-                const std::uintptr_t base = detail::loadAddress(library);
-                for (const detail::Symbol& symbol : detail::readSymbols(result.library))
-                    if (symbol.function) m_Functions[symbol.key].emplace_back(base + symbol.value, symbol.size);
-                    else m_Data.insert({symbol.key, {base + symbol.value, symbol.size}});
-            }
-#endif
-            ++m_Version;
-            m_Error.clear();
-            if (m_OnReload) m_OnReload(*this);
-#ifdef __x86_64__
-            detail::restore(previousOverwritten);
-#endif
-            if (previous)
-            {
-                dlclose(previous);
-                std::remove(previousPath.c_str());
-            }
-            for (std::size_t i = previousPatches.size(); i-- > 0;)
-            {
-                dlclose(previousPatches[i].first);
-                std::remove(previousPatches[i].second.c_str());
-            }
-        }
-        for (auto& object : m_Cache.objects) object.second.loaded = true;
-        if (result.patch)
-        {
-            ++m_Version;
-            m_Error.clear();
-            if (m_OnReload) m_OnReload(*this);
-        }
-        return true;
-    }
-
-    bool HotReloader::build()
-    {
-        if (m_Scan.valid()) m_Scan.get();
-        if (m_Pending.valid()) m_Pending.get(); // outdated, rebuild from what is on disk now
-        m_Seen = scan(m_SourceDirectories, m_IncludeDirectories);
-        return load(compile(m_Seen, false).get());
-    }
-
-    bool HotReloader::update()
-    {
-        if (m_Pending.valid())
-        {
-            if (m_Pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-            return load(m_Pending.get());
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        if (!m_Scan.valid())
-        {
-            if (now >= m_NextScan) // scanned off this thread: big trees must not stall a frame
-            {
-                const Directories sources = m_SourceDirectories;
-                const std::vector<std::string> includes = m_IncludeDirectories;
-                m_Scan = std::async(std::launch::async, [sources, includes]() { return scan(sources, includes); });
-            }
-            return false;
-        }
-        if (m_Scan.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-
-        Snapshot files = m_Scan.get();
-        m_NextScan = now + std::chrono::milliseconds(100);
-        // Build only once two scans agree, so a half-saved file is not compiled.
-        const bool stable = files == m_Seen;
-        m_Seen = std::move(files);
-        if (stable && m_Seen != m_Built) m_Pending = compile(m_Seen, true);
-        return false;
-    }
-
-    void* HotReloader::symbol(const char* name) const
-    {
-        void* found = m_Library ? dlsym(m_Library, name) : nullptr;
-        for (std::size_t i = m_Patches.size(); !found && i-- > 0;) // names added by a patch
-            found = dlsym(m_Patches[i].first, name);
-        return found;
-    }
-}
+} // namespace hrcpp
 #endif // HRCPP_IMPLEMENTATION

@@ -1,0 +1,12 @@
+# Decision records
+
+Short records of choices that would otherwise be questioned again. Add the next
+number; do not rewrite an accepted one, supersede it.
+
+- [0001. A single header](0001-single-header.md)
+- [0002. Linux only, for now](0002-linux-only.md)
+- [0003. Reload a shared library](0003-module-swap.md)
+- [0004. Function patching is opt-in](0004-function-patching.md)
+- [0005. Delegate to the user's build command](0005-build-command.md)
+- [0006. Poll file times and sizes](0006-polling.md)
+- [0007. No continuous integration service](0007-no-ci.md)

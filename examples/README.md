@@ -1,0 +1,17 @@
+# Examples
+
+Run each from its own directory, then edit the source and save.
+
+| Directory | Shows | Run |
+|---|---|---|
+| `library` | Module swap inside a running program | the command below, then `./host` |
+| `patching` | The same, keeping module globals (x86-64) | the command below, then `./host` |
+| `engine` | Your own build command builds the module | the command below, then `./host` |
+| `cmake` | Restart on change, hrcpp fetched by CMake | `cmake -S . -B build && cmake --build build --target watch` |
+| `daemon` | Restart on change in the background | `hrcpp -d`, `tail -f .hrcpp.log`, `hrcpp stop` |
+
+For `library`, `patching` and `engine`:
+
+    c++ -std=c++17 -I../../include main.cpp -o host -pthread -ldl
+
+`cmake` edits `src/main.cpp`; `daemon` edits `main.cpp`; the others edit `game/game.cpp`.
