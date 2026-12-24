@@ -20,3 +20,7 @@ build.zip
 **.vcxproj.user
 
 thirdparty/termcolor/
+
+# Graphify output is rebuilt locally
+graphify-out/
+!.claude/settings.json
