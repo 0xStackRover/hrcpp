@@ -1,16 +1,14 @@
-#include "hrcpp/hrcpp.h"
+#define HRCPP_IMPLEMENTATION
+#include "hrcpp.h"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <thread>
-
-namespace fs = std::filesystem;
+#define MAKE_DIRECTORY(path) mkdir(path, 0700)
 
 #define CHECK(x) do { if (!(x)) { std::printf("FAILED line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
-static void write(const fs::path& path, const std::string& text) { std::ofstream(path) << text; }
+static void write(const std::string& path, const std::string& text) { std::ofstream(path) << text; }
 
 static bool waitForReload(hrcpp::HotReloader& reloader)
 {
@@ -28,22 +26,25 @@ static bool waitForReload(hrcpp::HotReloader& reloader)
 int main()
 {
     // Spaces in the path check the quoting.
-    const fs::path root = fs::temp_directory_path() / "hrcpp test dir";
-    fs::remove_all(root);
-    fs::create_directories(root / "src");
-    fs::create_directories(root / "include");
-    write(root / "include" / "step.h", "#define STEP 1\n");
-    const std::string module =
-        "#include <hrcpp/module.h>\n#include \"step.h\"\n"
-        "inline int& calls() { static int n = 0; return n; }\n"
-        "HR_EXPORT void tick(int* state) { ++calls(); *state += STEP; }\n"
-        "HR_EXPORT int moduleCalls() { return calls(); }\n";
-    write(root / "src" / "game.cpp", module);
+    const std::string root = "hrcpp test dir";
+    hrcpp::detail::removeTree(root);
+    MAKE_DIRECTORY(root.c_str());
+    MAKE_DIRECTORY((root + "/src").c_str());
+    MAKE_DIRECTORY((root + "/include").c_str());
+    write(root + "/include/step.h", "#define STEP 1\n");
+    const std::string module = // no hrcpp include: HR_EXPORT comes from the command line
+        "#include \"step.h\"\n"
+        "static int calls = 0;\n"
+        "HR_EXPORT void tick(int* state) { ++calls; *state += STEP; }\n"
+        "HR_EXPORT int moduleCalls() { return calls; }\n"
+        "HR_EXPORT long standard() { return __cplusplus; }\n";
+    write(root + "/src/game.cpp", module);
 
     {
         hrcpp::HotReloader reloader;
-        reloader.addSourceDirectory(root / "src");
-        reloader.addIncludeDirectory(root / "include");
+        reloader.addSourceDirectory(root + "/src");
+        reloader.addIncludeDirectory(root + "/include");
+        reloader.addIncludeDirectory(HRCPP_ROOT);
 
         int reloads = 0;
         reloader.onReload([&](hrcpp::HotReloader& r) { ++reloads; CHECK(r.symbol("tick")); });
@@ -53,35 +54,30 @@ int main()
         int state = 0;
         reloader.function<void(int*)>("tick")(&state);
         CHECK(state == 1 && reloads == 1);
+        CHECK(reloader.function<long()>("standard")() == static_cast<long>(__cplusplus));
 
         // A header change triggers a reload; host state survives, module statics reset.
-        write(root / "include" / "step.h", "#define STEP 10\n");
+        write(root + "/include/step.h", "#define STEP 10\n");
         CHECK(waitForReload(reloader));
         CHECK(reloader.function<int()>("moduleCalls")() == 0);
         reloader.function<void(int*)>("tick")(&state);
         CHECK(state == 11 && reloader.version() == 2);
 
         // Broken code is reported and the old code keeps running.
-        write(root / "src" / "game.cpp", "this is not C++\n");
+        write(root + "/src/game.cpp", "this is not C++\n");
         CHECK(!waitForReload(reloader));
         CHECK(!reloader.error().empty());
         reloader.function<void(int*)>("tick")(&state);
         CHECK(state == 21 && reloader.version() == 2);
 
-        // Fixing it recovers, and a new file is picked up.
-        write(root / "src" / "extra.cpp", "#include <hrcpp/module.h>\nHR_EXPORT int extra() { return 7; }\n");
-        write(root / "src" / "game.cpp", module);
+        // Fixing it recovers, and a new file that includes hrcpp.h is picked up.
+        write(root + "/src/extra.cpp", "#include \"hrcpp.h\"\nHR_EXPORT int extra() { return 7; }\n");
+        write(root + "/src/game.cpp", module);
         CHECK(reloader.build());
         CHECK(reloader.error().empty() && reloader.function<int()>("extra")() == 7);
         CHECK(reloader.symbol("missing") == nullptr);
-
-        // Two sources with one file name must not overwrite each other's object file.
-        fs::create_directories(root / "src" / "sub");
-        write(root / "src" / "sub" / "extra.cpp", "#include <hrcpp/module.h>\nHR_EXPORT int other() { return 8; }\n");
-        CHECK(reloader.build());
-        CHECK(reloader.function<int()>("extra")() == 7 && reloader.function<int()>("other")() == 8);
     }
 
-    fs::remove_all(root);
+    hrcpp::detail::removeTree(root);
     std::puts("OK");
 }

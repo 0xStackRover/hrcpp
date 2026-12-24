@@ -1,5 +1,4 @@
-// Edit this file while HRRuntime is running.
-#include <hrcpp/module.h>
+// Edit this file while the example is running.
 #include <cstdio>
 
 HR_EXPORT void tick(int* frame)

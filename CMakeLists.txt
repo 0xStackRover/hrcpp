@@ -1,30 +1,52 @@
+# Optional: include/hrcpp.h works on its own.
 cmake_minimum_required(VERSION 3.16)
-project(hrcpp LANGUAGES CXX)
+project(hrcpp VERSION 0.1.0 LANGUAGES CXX)
 
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "hrcpp supports Linux only")
+endif()
+
+# The example and test are off when hrcpp is part of another project.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(HRCPP_IS_TOP_LEVEL ON)
+else()
+    set(HRCPP_IS_TOP_LEVEL OFF)
+endif()
+option(HRCPP_BUILD_EXAMPLE "Build the hrcpp example" ${HRCPP_IS_TOP_LEVEL})
+option(HRCPP_BUILD_TESTS "Build the hrcpp test" ${HRCPP_IS_TOP_LEVEL})
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
 
-add_library(hrcpp HRLib/src/HotReloader.cpp)
+add_library(hrcpp INTERFACE)
 add_library(hrcpp::hrcpp ALIAS hrcpp)
-target_include_directories(hrcpp PUBLIC HRLib/include)
-target_compile_features(hrcpp PUBLIC cxx_std_17)
-target_link_libraries(hrcpp PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-set_target_properties(hrcpp PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-target_compile_definitions(hrcpp PRIVATE
-    HRCPP_CXX="${CMAKE_CXX_COMPILER}"
-    HRCPP_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/HRLib/include")
-if(MSVC)
-    # shortcut: x64 only; pick vcvarsarm64.bat when ARM builds are needed.
-    string(REGEX REPLACE "/VC/Tools/.*" "/VC/Auxiliary/Build/vcvars64.bat" HRCPP_VCVARS "${CMAKE_CXX_COMPILER}")
-    target_compile_definitions(hrcpp PRIVATE HRCPP_VCVARS="${HRCPP_VCVARS}")
+target_include_directories(hrcpp INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(hrcpp INTERFACE cxx_std_11)
+target_link_libraries(hrcpp INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
+
+if(HRCPP_BUILD_EXAMPLE)
+    add_executable(hrcpp_example example/main.cpp)
+    target_link_libraries(hrcpp_example PRIVATE hrcpp::hrcpp)
+    target_compile_definitions(hrcpp_example PRIVATE
+        HRCPP_EXAMPLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/example/game")
 endif()
 
-if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
-    add_executable(HRRuntime HRRuntime/src/main.cpp)
-    target_link_libraries(HRRuntime PRIVATE hrcpp)
-    target_compile_definitions(HRRuntime PRIVATE HRTEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/HRTest/src")
-
+if(HRCPP_BUILD_TESTS)
     enable_testing()
-    add_executable(reload_test HRLib/tests/reload_test.cpp)
-    target_link_libraries(reload_test PRIVATE hrcpp)
+    add_executable(reload_test test/reload_test.cpp)
+    target_link_libraries(reload_test PRIVATE hrcpp::hrcpp)
+    target_compile_definitions(reload_test PRIVATE HRCPP_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME reload_test COMMAND reload_test)
 endif()
+
+set(HRCPP_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/hrcpp)
+install(FILES include/hrcpp.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(TARGETS hrcpp EXPORT hrcppTargets)
+install(EXPORT hrcppTargets NAMESPACE hrcpp:: DESTINATION ${HRCPP_CMAKE_DIR})
+write_basic_package_version_file(hrcppConfigVersion.cmake
+    COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT)
+install(FILES cmake/hrcppConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/hrcppConfigVersion.cmake
+    DESTINATION ${HRCPP_CMAKE_DIR})

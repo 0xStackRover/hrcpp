@@ -10,10 +10,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        compiler: [g++, clang++]
+    runs-on: ubuntu-latest
+    env:
+      CXX: ${{ matrix.compiler }}
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build
-      - run: cmake --build build --config Debug
-      - run: ctest --test-dir build -C Debug --output-on-failure
+      - name: Build and test with every C++ standard
+        run: |
+          for std in 11 14 17 20 23; do
+            echo "::group::C++$std"
+            cmake -S . -B build$std -DCMAKE_CXX_STANDARD=$std -DCMAKE_CXX_STANDARD_REQUIRED=ON
+            cmake --build build$std
+            ctest --test-dir build$std --output-on-failure
+            echo "::endgroup::"
+          done

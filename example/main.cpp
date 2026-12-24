@@ -1,12 +1,12 @@
-#include "hrcpp/hrcpp.h"
+#define HRCPP_IMPLEMENTATION
+#include "hrcpp.h"
 
-#include <chrono>
 #include <thread>
 
-int main()
+int main(int argc, char** argv)
 {
     hrcpp::HotReloader reloader;
-    reloader.addSourceDirectory(HRTEST_DIR);
+    reloader.addSourceDirectory(argc > 1 ? argv[1] : HRCPP_EXAMPLE_DIR);
     reloader.build();
 
     int frame = 0; // owned by the host, so it survives reloads
