@@ -496,6 +496,20 @@ if command -v gdb > /dev/null; then
     echo "ok attach"
 fi
 
+# C, not only C++: the same one command.
+project plain_c
+printf 'int step(void) { return 1; }\n' > game.c
+printf '#include <stdio.h>\n#include <unistd.h>\nint step(void);\nint main(void) { int n = 0; for (;;) { printf("frame %%d step %%d\\n", ++n, step()); fflush(stdout); usleep(100000); } }\n' > main.c
+printf 'app: main.o game.o\n\t$(CC) main.o game.o -o app\nclean:\n\trm -f app *.o\n' > Makefile
+setsid "$hrcpp" > out.log 2>&1 < /dev/null &
+group=$!
+wait_for "step 1"
+sed -i 's/return 1/return 2/' game.c
+wait_for "step 2"
+grep -q restarting out.log && { echo "FAILED: restarted"; cat out.log; exit 1; }
+stop
+echo "ok C"
+
 # A build that puts -fPIE last: said at the start, and a change restarts.
 project pie
 printf 'int seen = 0;\nint step() { return 1; }\n' > world.cpp

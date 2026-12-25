@@ -70,6 +70,18 @@ cmake -S consumer -B consumer/build -DCMAKE_PREFIX_PATH="$dir/prefix" > /dev/nul
 cmake --build consumer/build > /dev/null
 echo "ok install"
 
+if command -v rustc > /dev/null; then
+    cd "$dir/examples/rust"
+    c++ -std=c++17 -I../../include main.cpp -o host -pthread -ldl
+    run ./host
+    wait_for "frame 2" out.log
+    sed -i 's/"frame {}/"edited {}/' game.rs
+    wait_for "edited" out.log
+    [ "$(grep -m1 edited out.log | awk '{print $2}')" -gt 2 ] || { echo "FAILED: the count reset"; cat out.log; exit 1; }
+    stop
+    echo "ok rust module"
+fi
+
 if [ "$(uname -m)" = x86_64 ]; then
     cd "$dir/examples/make"
     run "$dir/prefix/bin/hrcpp"
