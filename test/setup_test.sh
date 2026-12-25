@@ -8,11 +8,12 @@ include=$(cd "$(dirname "$0")/../include" && pwd)
 dir=$(mktemp -d)
 export TMPDIR="$dir"
 group=
-trap 'test -z "$group" || kill -TERM "-$group" 2>/dev/null || true; rm -rf "$dir"' EXIT
+app=
+trap 'test -z "$app" || kill "$app" 2>/dev/null; test -z "$group" || kill -TERM "-$group" 2>/dev/null || true; rm -rf "$dir"' EXIT
 
-wait_for() { # $1: pattern
+wait_for() { # $1: pattern, $2: file
     i=0
-    until grep -q "$1" out.log 2>/dev/null; do
+    until grep -q "$1" "${2:-out.log}" 2>/dev/null; do
         i=$((i + 1))
         [ $i -lt 900 ] || { echo "FAILED: no '$1'"; grep -v ^tick out.log | tail -30; tail -3 out.log; exit 1; }
         sleep 0.1
@@ -464,6 +465,36 @@ wait_for "restarting: a thread is still running the old forever()"
 wait_for "work 3 2"
 stop
 echo "ok never-ending loop"
+
+# A program that someone else started.
+if command -v gdb > /dev/null; then
+    project attached
+    printf 'int step() { return 1; }\n' > game.cpp
+    printf '#include <cstdio>\n#include <unistd.h>\nint step();\nint main() { for (;;) { std::printf("step %%d\\n", step()); std::fflush(stdout); usleep(100000); } }\n' > main.cpp
+    printf 'app: main.o game.o\n\t$(CXX) main.o game.o -o app\n%%.o: %%.cpp\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile
+    printf 'watch = .\nbuild = make CXXFLAGS="%s"\nobjects = .\n' "$flags" > .hrcpp
+    make -s CXXFLAGS="$flags"
+    ./app > app.log 2>&1 < /dev/null &
+    app=$!
+    setsid "$hrcpp" attach $app > out.log 2>&1 < /dev/null &
+    group=$!
+    wait_for "attached to the program\|cannot attach"
+    if grep -q "cannot attach" out.log; then
+        echo "skipped attach: not allowed here"
+    else
+        sed -i 's/return 1/return 2/' game.cpp
+        wait_for "patched" app.log
+        wait_for "step 2" app.log
+        sed -i 's/step %d/next %d/; s/int step();/int step(); int extra = 7;/' main.cpp
+        wait_for "restarting: main changed" app.log
+        wait_for "next 2" app.log
+        kill -0 $app || { echo "FAILED: the program is gone"; exit 1; }
+    fi
+    stop
+    kill $app
+    app=
+    echo "ok attach"
+fi
 
 # A build that puts -fPIE last: said at the start, and a change restarts.
 project pie
