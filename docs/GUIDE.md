@@ -51,16 +51,22 @@ ship. If the build makes several programs, name one with `run = ...`.
 | You change | hrcpp |
 |---|---|
 | Code | patches the running program; globals keep their values |
+| `main`, or a global's starting value | restarts it: neither can be taken over while running |
+| A plugin opened with `dlopen` | patches that plugin, not others with the same names |
 | The members or layout of a type | restarts it |
 | A build file, flags, a linked library | builds everything and restarts it |
 | Anything else it cannot patch in | restarts it, and says why |
 
 **Limits.**
 
-- A function that is already running, such as your main loop, keeps its old body until it is
-  called again. Statics inside patched functions start over.
+- A function that is already running keeps its old body until it is called again. For `main`
+  hrcpp restarts; a loop in another thread's function it cannot see, so keep the work in a
+  function the loop calls. Statics inside patched functions start over.
 - A restart loses state unless you save it (below).
-- Plugins your program opens later with `dlopen` are not patched.
+- Plugins: after its first patch a plugin stays loaded even if your program closes it, and
+  its names become visible to plugins opened later. Link plugins with
+  `-Wl,-Bsymbolic-functions` if several export the same names. Two that define the same
+  global variable restart the program instead.
 - A CMake project is built with `-O2` added, not as your usual build type.
 - C and C++ on x86-64 only.
 
@@ -82,7 +88,7 @@ if (const char* path = std::getenv("HRCPP_STATE")) { /* read it, then remove it 
 It may be called from another thread, so guard data your program is changing.
 
 **Another build tool.** Compile with
-`-g -gdwarf-4 -fPIC -fpatchable-function-entry=16 -fno-inline -fsemantic-interposition`
+`-g -gdwarf-4 -fPIC -ffunction-sections -fpatchable-function-entry=16 -fno-inline -fsemantic-interposition`
 (Clang older than 11 has no last flag), link with `-rdynamic`, keep symbols, no
 link-time optimisation, and write `.hrcpp`:
 

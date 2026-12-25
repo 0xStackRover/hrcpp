@@ -164,6 +164,8 @@ namespace hrcpp
             std::string restart; // patchProgram: why this change cannot be patched in
             // patchProgram: the types the patch brings, known once it is in.
             std::map<std::string, std::set<std::string>> types;
+            std::set<int> targets; // patchProgram: the binaries whose functions it replaces
+            std::map<std::string, std::map<std::string, std::size_t>> starts; // of the objects it brings
         };
         struct Object
         {
@@ -194,6 +196,17 @@ namespace hrcpp
             std::uintptr_t address;
             std::size_t size;
             bool patchable; // a function that starts with room for a jump
+            int module;     // patchProgram: which of the program's binaries it belongs to
+        };
+        struct LoadedModule // the program, or a library it has loaded
+        {
+            std::string path; // as the loader names it
+            std::uintptr_t base;
+            std::string file;
+            std::uint64_t inode; // of the file that is mapped
+            int id;
+            bool ours; // built for patching
+            bool late; // opened by the program after it started: a plugin
         };
         struct LoadedPatch
         {
@@ -229,7 +242,10 @@ namespace hrcpp
         // Loading, on the caller's thread
         bool load(const BuildResult& result);
         bool swapModule(const BuildResult& result);
-        bool applyPatch(const std::string& library);
+        bool applyPatch(const std::string& library, const std::set<int>& targets);
+        void refreshModules();
+        std::size_t addModules(bool late);
+        void forgetModule(int id);
         void announceReload();
         bool fail(const std::string& message);
         static void closePatches(std::vector<LoadedPatch>& patches);
@@ -259,7 +275,12 @@ namespace hrcpp
         std::map<std::string, std::vector<CodeRange>> m_Functions;         // every copy, oldest first
         std::map<std::string, CodeRange> m_Data;                           // the copy in use
         std::vector<std::pair<std::uintptr_t, std::string>> m_Overwritten; // code to put back
-        std::set<std::string> m_Ambiguous; // patchProgram: names two functions of the program share
+        std::set<std::string> m_Ambiguous; // patchProgram: names two functions of one binary share
+        // patchProgram: what is loaded now, and which binaries define each global name
+        std::vector<LoadedModule> m_Modules;
+        std::map<std::string, std::set<int>> m_Strong;
+        std::uint64_t m_ModulesSeen = 0; // the loader's count of opens and closes
+        int m_LastModule = 0;
 
         int m_Builds = 0;
         int m_Version = 0;
@@ -627,10 +648,12 @@ namespace hrcpp
             std::uint64_t size;
             bool function;
             bool writable; // data that a constructor could overwrite
+            bool strong;   // global and not weak: meant to be defined once
         };
 
         // Defined functions and global data of a library this process just linked.
-        inline std::vector<Symbol> readSymbols(const std::string& path, std::set<std::string>* sources = nullptr)
+        inline std::vector<Symbol> readSymbols(const std::string& path, std::set<std::string>* sources = nullptr,
+                                               std::set<std::string>* undefined = nullptr)
         {
             const std::string file = readBinary(path);
             std::vector<Symbol> symbols;
@@ -659,20 +682,23 @@ namespace hrcpp
                         source = name;
                         if (sources) sources->insert(name.substr(name.rfind('/') + 1));
                     }
+                    if (undefined && symbol.st_shndx == SHN_UNDEF && !name.empty()) undefined->insert(name);
                     if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx >= sections.size()) continue;
+                    // Weak ones, such as inline functions and vtables, are meant to be in many places.
+                    const bool strong = ELF64_ST_BIND(symbol.st_info) == STB_GLOBAL;
                     if (type == STT_FUNC)
                     {
                         // Local functions only from our sources, never the C runtime's own.
                         if (local && !isSource(source)) continue;
-                        symbols.push_back(
-                            {local ? source + "\n" + name : name, symbol.st_value, symbol.st_size, true, false});
+                        symbols.push_back({local ? source + "\n" + name : name, symbol.st_value, symbol.st_size, true,
+                                           false, strong});
                     }
                     else if (type == STT_OBJECT && !local)
                     {
                         const std::string section = sectionNames + sections[symbol.st_shndx].sh_name;
                         const bool writable = (sections[symbol.st_shndx].sh_flags & SHF_WRITE) &&
                                               section.compare(0, 12, ".data.rel.ro") != 0;
-                        symbols.push_back({name, symbol.st_value, symbol.st_size, false, writable});
+                        symbols.push_back({name, symbol.st_value, symbol.st_size, false, writable, strong});
                     }
                 }
             }
@@ -910,6 +936,29 @@ namespace hrcpp
             std::uintptr_t base;
         };
 
+        inline int loaderCount(dl_phdr_info* info, std::size_t, void* count)
+        {
+            *static_cast<std::uint64_t*>(count) = info->dlpi_adds + info->dlpi_subs;
+            return 1; // every entry has the same totals
+        }
+
+        // Of the file mapped at `base`, from /proc: the file on disk may have been replaced since.
+        inline std::uint64_t mappedInode(std::uintptr_t address)
+        {
+            std::ifstream maps("/proc/self/maps");
+            for (std::string line; std::getline(maps, line);)
+            {
+                std::istringstream fields(line);
+                std::uintptr_t from = 0, to = 0;
+                char dash = 0;
+                std::string permissions, offset, device;
+                std::uint64_t inode = 0;
+                fields >> std::hex >> from >> dash >> to >> permissions >> offset >> device >> std::dec >> inode;
+                if (inode && address >= from && address < to) return inode;
+            }
+            return 0;
+        }
+
         inline int addModule(dl_phdr_info* info, std::size_t, void* list)
         {
             std::vector<Module>& modules = *static_cast<std::vector<Module>*>(list);
@@ -1140,6 +1189,93 @@ namespace hrcpp
             return any;
         }
 
+        // What a running program does not take from a patch: main, which never starts over, and the
+        // starting values of globals, which keep their current ones. A change to either shows as a
+        // different number for that name.
+        using Starts = std::map<std::string, std::size_t>;
+
+        inline Starts readStarts(const std::string& object)
+        {
+            Starts starts;
+            const std::string file = readBinary(object);
+            Elf64_Ehdr header;
+            if (file.size() < sizeof header) return starts;
+            std::memcpy(&header, file.data(), sizeof header);
+            if (header.e_shoff + header.e_shnum * sizeof(Elf64_Shdr) > file.size()) return starts;
+            std::vector<Elf64_Shdr> sections(header.e_shnum);
+            std::memcpy(sections.data(), file.data() + header.e_shoff, sections.size() * sizeof(Elf64_Shdr));
+            const char* const sectionNames = file.data() + sections[header.e_shstrndx].sh_offset;
+            for (const Elf64_Shdr& table : sections)
+            {
+                if (table.sh_type != SHT_SYMTAB) continue;
+                const char* const names = file.data() + sections[table.sh_link].sh_offset;
+                std::vector<Elf64_Sym> symbols(table.sh_size / sizeof(Elf64_Sym));
+                std::memcpy(symbols.data(), file.data() + table.sh_offset, symbols.size() * sizeof(Elf64_Sym));
+
+                // What a relocation points at, by content where the place in the file may move.
+                const auto target = [&](const Elf64_Rela& fix) -> std::string {
+                    const Elf64_Sym& symbol = symbols[ELF64_R_SYM(fix.r_info)];
+                    if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx >= sections.size())
+                        return names + symbol.st_name;
+                    const Elf64_Shdr& in = sections[symbol.st_shndx];
+                    const std::string section = sectionNames + in.sh_name;
+                    if (section.compare(0, 7, ".rodata") != 0)
+                        return ELF64_ST_TYPE(symbol.st_info) == STT_SECTION ? section : names + symbol.st_name;
+                    const int type = ELF64_R_TYPE(fix.r_info);
+                    const bool relative = type == R_X86_64_PC32 || type == R_X86_64_PLT32;
+                    const std::size_t at =
+                        static_cast<std::size_t>(symbol.st_value + fix.r_addend + (relative ? 4 : 0));
+                    if (at >= in.sh_size) return section;
+                    const char* const data = file.data() + in.sh_offset + at;
+                    if (in.sh_entsize && !(in.sh_flags & SHF_STRINGS))
+                        return std::string(data, std::min<std::size_t>(in.sh_entsize, in.sh_size - at));
+                    return std::string(data, strnlen(data, in.sh_size - at));
+                };
+
+                for (const Elf64_Sym& symbol : symbols)
+                {
+                    if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx >= sections.size()) continue;
+                    const std::string name = names + symbol.st_name;
+                    const Elf64_Shdr& in = sections[symbol.st_shndx];
+                    const int type = ELF64_ST_TYPE(symbol.st_info);
+                    // Weak data, vtables and type information are the compiler's own.
+                    const bool global = type == STT_OBJECT && ELF64_ST_BIND(symbol.st_info) == STB_GLOBAL &&
+                                        name.compare(0, 3, "_ZT") != 0;
+                    if (!global && !(type == STT_FUNC && name == "main")) continue;
+                    std::string content = std::to_string(symbol.st_size) + ":";
+                    if (in.sh_type != SHT_NOBITS)
+                        content.append(file, in.sh_offset + symbol.st_value, symbol.st_size);
+                    else
+                        content.append(symbol.st_size, '\0'); // from zero to a value moves it out of .bss
+                    for (const Elf64_Shdr& fixes : sections)
+                    {
+                        if (fixes.sh_type != SHT_RELA || fixes.sh_info != symbol.st_shndx) continue;
+                        for (std::size_t i = 0; i < fixes.sh_size / sizeof(Elf64_Rela); ++i)
+                        {
+                            Elf64_Rela fix;
+                            std::memcpy(&fix, file.data() + fixes.sh_offset + i * sizeof fix, sizeof fix);
+                            if (fix.r_offset < symbol.st_value || fix.r_offset >= symbol.st_value + symbol.st_size)
+                                continue;
+                            content += std::to_string(fix.r_offset - symbol.st_value) + "=" + target(fix) + ";";
+                        }
+                    }
+                    starts[name] = std::hash<std::string>()(content);
+                }
+            }
+            return starts;
+        }
+
+        // The first name that would not be taken over, or "".
+        inline std::string changedStart(const Starts& before, const Starts& after)
+        {
+            for (const auto& now : after)
+            {
+                const auto old = before.find(now.first);
+                if (old != before.end() && old->second != now.second) return now.first;
+            }
+            return "";
+        }
+
         class PipeBuffer : public std::streambuf // the read end of a pipe, as a stream
         {
           public:
@@ -1239,7 +1375,9 @@ namespace hrcpp
         {
             Layouts layouts;
             std::vector<Unit> units;
-            bool broken; // part of it could not be read
+            bool broken;                                  // part of it could not be read
+            std::map<int, std::set<std::string>> sources; // of each binary, from its debug information
+            std::map<std::string, Starts> starts;         // of each object file, as it is running
         };
 
         // Of the rebuilt objects, those that belong in this program. A build may also rebuild tests
@@ -1499,6 +1637,7 @@ namespace hrcpp
         {
             if (!attach()) return false;
             if (m_Pending.valid()) m_Pending.get();
+            refreshModules();
             return load(startProgramPatch(!m_BuildCommand.empty() && m_Trigger.empty()).get()) || m_Error.empty();
         }
         if (m_Scan.valid()) m_Scan.get();
@@ -1529,14 +1668,14 @@ namespace hrcpp
             const bool built = detail::execute({"/bin/sh", "-c", command}, log);
             const std::string messages = detail::readFile(log);
             std::remove(log.c_str());
-            if (!built) return {false, library, messages, 0, false, false, Snapshot(), "", {}};
+            if (!built) return {false, library, messages, 0, false, false, Snapshot(), "", {}, {}, {}};
 
             // A copy under a new name: the loader would hand back the old library for the same file.
             std::ifstream from(output, std::ios::binary);
             if (!from || !(std::ofstream(library, std::ios::binary) << from.rdbuf()))
-                return {false, library, "the build command did not produce " + output, 0, false, false, Snapshot(),
-                        "",    {}};
-            return {true, library, "", 0, false, false, Snapshot(), "", {}};
+                return {false, library, "the build command did not produce " + output, 0, false, false, Snapshot(), "",
+                        {},    {}};
+            return {true, library, "", 0, false, false, Snapshot(), "", {}, {}, {}};
         });
     }
 
@@ -1586,7 +1725,7 @@ namespace hrcpp
     HotReloader::BuildResult HotReloader::compileAndLink(const CompileJob& job, Cache& cache)
     {
         BuildResult result = {
-            false, job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable, Snapshot(), "", {}};
+            false, job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable, Snapshot(), "", {}, {}, {}};
         const std::vector<std::pair<std::string, Object*>> stale = findStaleObjects(job, cache);
         if (cache.objects.empty())
         {
@@ -1786,48 +1925,11 @@ namespace hrcpp
         if (m_Attached) return true;
         if (m_AttachFailed) return false; // said once
 #ifdef __x86_64__
-        std::vector<detail::Module> modules;
-        dl_iterate_phdr(detail::addModule, &modules);
-        std::size_t patchable = 0;
-        std::vector<std::string> binaries;
-        for (const detail::Module& module : modules)
-        {
-            // System libraries are never patched.
-            if (module.path.compare(0, 5, "/lib/") == 0 || module.path.compare(0, 7, "/lib64/") == 0 ||
-                module.path.compare(0, 9, "/usr/lib/") == 0)
-                continue;
-            const std::vector<detail::Symbol> symbols = detail::readSymbols(module.path);
-            bool ours = false; // built with room for jumps; system libraries are not
-            for (const detail::Symbol& symbol : symbols)
-                ours = ours || (symbol.function && detail::hasRoomForJump(module.base + symbol.value, symbol.size));
-            if (!ours) continue;
-            // Absolute, for a program that changes directory while its types are read.
-            std::string name = module.path;
-            if (char* file = realpath(module.path.c_str(), nullptr))
-            {
-                name = file;
-                std::free(file);
-                detail::stampOf(name, m_Binaries[name]);
-            }
-            if (module.path == "/proc/self/exe") m_Program = name;
-            // By process id: the program as it is running, even once the build has replaced it.
-            binaries.push_back(module.path == "/proc/self/exe" ? "/proc/" + std::to_string(getpid()) + "/exe" : name);
-            for (const detail::Symbol& symbol : symbols)
-            {
-                const std::uintptr_t address = module.base + symbol.value;
-                const bool room = symbol.function && detail::hasRoomForJump(address, symbol.size);
-                patchable += room;
-                if (symbol.function)
-                {
-                    // Static functions of same-named files cannot be told apart.
-                    if (symbol.key.find('\n') != std::string::npos && !m_Functions[symbol.key].empty())
-                        m_Ambiguous.insert(symbol.key);
-                    m_Functions[symbol.key].push_back({address, symbol.size, room});
-                }
-                else
-                    m_Data.insert({symbol.key, {address, symbol.size, false}});
-            }
-        }
+        m_Types = std::make_shared<detail::ProgramTypes>();
+        m_Reading = std::make_shared<std::shared_future<void>>(
+            std::async(std::launch::deferred, []() {}).share()); // nothing to wait for yet
+        dl_iterate_phdr(detail::loaderCount, &m_ModulesSeen);
+        const std::size_t patchable = addModules(false);
         if (!patchable)
         {
             m_AttachFailed = true;
@@ -1844,24 +1946,175 @@ namespace hrcpp
         }
         m_Applied = m_Objects = scanObjects(m_ObjectDirectories);
         m_Seen = m_Built = scan(m_SourceDirectories, m_IncludeDirectories, m_Extensions, m_Excluded);
-        m_Types = std::make_shared<detail::ProgramTypes>();
-        const std::shared_ptr<detail::ProgramTypes> types = m_Types;
-        m_Reading = std::make_shared<std::shared_future<void>>(
-            std::async(std::launch::async, [binaries, types]() {
-                const auto start = std::chrono::steady_clock::now();
-                for (const std::string& binary : binaries)
-                    detail::readLayouts(binary, types->layouts, &types->units, &types->broken);
-                const auto took =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-                detail::note("read " + std::to_string(types->layouts.size()) + " types of the program in " +
-                             std::to_string(took.count()) + " ms");
-            }).share());
+        // What each object file starts with, to compare a rebuilt one against.
+        {
+            const std::shared_ptr<detail::ProgramTypes> types = m_Types;
+            const std::shared_future<void> previous = *m_Reading;
+            const Snapshot objects = m_Objects;
+            *m_Reading = std::async(std::launch::async, [types, previous, objects]() {
+                             previous.wait();
+                             for (const auto& object : objects)
+                                 types->starts[object.first] = detail::readStarts(object.first);
+                         }).share();
+        }
         m_Attached = true;
         detail::note("attached: " + std::to_string(patchable) + " replaceable functions, watching " +
                      std::to_string(m_Objects.size()) + " object files");
         return true;
 #else
         return fail("patching needs x86-64");
+#endif
+    }
+
+    // Registers the loaded binaries not seen before, and starts reading their types. Returns how many
+    // functions they offer for replacing.
+    std::size_t HotReloader::addModules(bool late)
+    {
+        std::size_t patchable = 0;
+#ifdef __x86_64__
+        std::vector<detail::Module> modules;
+        dl_iterate_phdr(detail::addModule, &modules);
+        std::vector<std::pair<int, std::string>> binaries;
+        for (const detail::Module& module : modules)
+        {
+            const std::string& path = module.path;
+            bool known = false;
+            for (const LoadedModule& old : m_Modules)
+                known = known || (old.path == path && old.base == module.base);
+            if (known) continue;
+            const bool program = path == "/proc/self/exe";
+            m_Modules.push_back({path, module.base, path, 0, ++m_LastModule, false, late});
+            LoadedModule& added = m_Modules.back();
+            // System libraries are never patched, and neither are hrcpp's own patches.
+            if (path.compare(0, 5, "/lib/") == 0 || path.compare(0, 7, "/lib64/") == 0 ||
+                path.compare(0, 9, "/usr/lib/") == 0 || path.compare(0, m_BuildDirectory.size(), m_BuildDirectory) == 0)
+                continue;
+            // Held while it is read, so that the program cannot close it under us.
+            void* const held = program ? nullptr : dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD);
+            if (!program && !held) continue;
+            struct stat info = {};
+            added.inode = detail::mappedInode(module.base + 1);
+            if (!program && (stat(path.c_str(), &info) != 0 || added.inode != info.st_ino))
+            {
+                detail::note("not patching " + path + ": the file changed since it was loaded");
+                dlclose(held);
+                continue;
+            }
+            const std::vector<detail::Symbol> symbols = detail::readSymbols(path);
+            for (const detail::Symbol& symbol : symbols) // system libraries have no room for jumps
+                added.ours =
+                    added.ours || (symbol.function && detail::hasRoomForJump(module.base + symbol.value, symbol.size));
+            if (added.ours)
+            {
+                // Absolute, for a program that changes directory while its types are read.
+                if (char* file = realpath(path.c_str(), nullptr))
+                {
+                    added.file = file;
+                    std::free(file);
+                    detail::stampOf(added.file, m_Binaries[added.file]);
+                }
+                if (program) m_Program = added.file;
+                // By process id: the program as it is running, even once the build has replaced it.
+                binaries.emplace_back(added.id, program ? "/proc/" + std::to_string(getpid()) + "/exe" : added.file);
+                std::size_t count = 0;
+                for (const detail::Symbol& symbol : symbols)
+                {
+                    const std::uintptr_t address = module.base + symbol.value;
+                    const bool room = symbol.function && detail::hasRoomForJump(address, symbol.size);
+                    count += room;
+                    if (symbol.strong) m_Strong[symbol.key].insert(added.id);
+                    if (!symbol.function)
+                    {
+                        m_Data.insert({symbol.key, {address, symbol.size, false, added.id}});
+                        continue;
+                    }
+                    // Static functions of same-named files cannot be told apart.
+                    if (symbol.key.find('\n') != std::string::npos)
+                        for (const CodeRange& copy : m_Functions[symbol.key])
+                            if (copy.module == added.id) m_Ambiguous.insert(symbol.key);
+                    m_Functions[symbol.key].push_back({address, symbol.size, room, added.id});
+                }
+                patchable += count;
+                if (late)
+                    detail::note("loaded " + added.file + ": " + std::to_string(count) + " replaceable functions");
+            }
+            if (held) dlclose(held);
+        }
+        if (binaries.empty()) return patchable;
+        const std::shared_ptr<detail::ProgramTypes> types = m_Types;
+        const std::shared_future<void> previous = *m_Reading;
+        *m_Reading = std::async(std::launch::async, [binaries, types, previous]() {
+                         previous.wait();
+                         const auto start = std::chrono::steady_clock::now();
+                         for (const auto& binary : binaries)
+                         {
+                             std::vector<detail::Unit> units;
+                             detail::readLayouts(binary.second, types->layouts, &units, &types->broken);
+                             for (const detail::Unit& unit : units)
+                                 types->sources[binary.first].insert(unit.source);
+                             types->units.insert(types->units.end(), units.begin(), units.end());
+                         }
+                         const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start);
+                         detail::note("read " + std::to_string(types->layouts.size()) + " types of the program in " +
+                                      std::to_string(took.count()) + " ms");
+                     }).share();
+#else
+        (void)late;
+#endif
+        return patchable;
+    }
+
+    // Nothing of a closed library may be written to again: its memory is gone.
+    void HotReloader::forgetModule(int id)
+    {
+        for (auto function = m_Functions.begin(); function != m_Functions.end();)
+        {
+            std::vector<CodeRange>& copies = function->second;
+            copies.erase(
+                std::remove_if(copies.begin(), copies.end(), [id](const CodeRange& copy) { return copy.module == id; }),
+                copies.end());
+            if (copies.empty())
+                function = m_Functions.erase(function);
+            else
+                ++function;
+        }
+        for (auto data = m_Data.begin(); data != m_Data.end();)
+            if (data->second.module == id)
+                data = m_Data.erase(data);
+            else
+                ++data;
+        for (auto& name : m_Strong)
+            name.second.erase(id);
+    }
+
+    // Notices the plugins the program has opened or closed since the last look.
+    void HotReloader::refreshModules()
+    {
+#ifdef __x86_64__
+        std::uint64_t count = 0;
+        dl_iterate_phdr(detail::loaderCount, &count);
+        if (count == m_ModulesSeen) return;
+        m_ModulesSeen = count;
+        std::vector<detail::Module> modules;
+        dl_iterate_phdr(detail::addModule, &modules);
+        for (std::size_t i = m_Modules.size(); i-- > 0;)
+        {
+            const LoadedModule& old = m_Modules[i];
+            bool present = false;
+            for (const detail::Module& module : modules)
+                present = present || (module.path == old.path && module.base == old.base);
+            // The same name at the same place may still be another file, opened again.
+            if (present && (!old.ours || !old.late || detail::mappedInode(old.base + 1) == old.inode)) continue;
+            if (old.ours)
+            {
+                detail::note("unloaded " + old.file);
+                forgetModule(old.id);
+                m_Binaries.erase(old.file);
+            }
+            m_Modules.erase(m_Modules.begin() + i);
+        }
+        addModules(true);
 #endif
     }
 
@@ -1877,14 +2130,23 @@ namespace hrcpp
                                     : restartAfter   ? detail::fullRebuild(m_BuildCommand)
                                                      : m_BuildCommand;
         const std::vector<std::string> directories = m_ObjectDirectories;
-        const std::string linkedProgram = m_Program;
+        std::vector<std::pair<int, std::string>> binaries; // loaded and built for patching
+        bool plugins = false;
+        for (const LoadedModule& module : m_Modules)
+            if (module.ours)
+            {
+                binaries.emplace_back(module.id, module.file);
+                plugins = plugins || module.late;
+            }
+        // A plugin's patch calls its own functions, not same-named ones of another plugin.
+        if (plugins) job.linkOptions += "-Wl,-Bsymbolic-functions\n";
         const Snapshot applied = m_Applied;
         const std::shared_future<void> reading = *m_Reading;
         const std::shared_ptr<detail::ProgramTypes> program = m_Types; // only one patch is made at a time
         return std::async(
             std::launch::async,
-            [job, command, directories, linkedProgram, applied, reading, program, restartAfter]() -> BuildResult {
-                BuildResult result = {false, "", "", 0, true, true, Snapshot(), "", {}};
+            [job, command, directories, binaries, applied, reading, program, restartAfter]() -> BuildResult {
+                BuildResult result = {false, "", "", 0, true, true, Snapshot(), "", {}, {}, {}};
                 if (!command.empty())
                 {
                     const std::string log = job.directory + "/" + job.name + ".build";
@@ -1927,9 +2189,36 @@ namespace hrcpp
                     rebuilt.emplace_back(paths[i], read[i].units.front());
                     typesOf[paths[i]].swap(read[i].layouts);
                 }
-                std::set<std::string> linked;
-                detail::readSymbols(linkedProgram, &linked);
+                std::set<std::string> linked; // names of the sources of the rebuilt binaries
+                std::map<int, std::set<std::string>> linkedBy;
+                for (const auto& binary : binaries)
+                {
+                    detail::readSymbols(binary.second, &linkedBy[binary.first]);
+                    linked.insert(linkedBy[binary.first].begin(), linkedBy[binary.first].end());
+                }
                 const std::vector<std::string> own = detail::ownObjects(rebuilt, program->units, linked);
+                for (const std::string& object : own)
+                {
+                    detail::Starts& now = result.starts[object] = detail::readStarts(object);
+                    const std::string name = detail::changedStart(program->starts[object], now);
+                    if (name.empty()) continue;
+                    result.restart = name == "main" ? "main changed, and it is already running"
+                                                    : "the starting value of " + name + " changed";
+                    return result;
+                }
+                for (const std::string& object : own)
+                    for (const auto& built : rebuilt)
+                    {
+                        if (built.first != object) continue;
+                        const std::string& source = built.second.source;
+                        bool found = false;
+                        for (const auto& binary : binaries)
+                            if (program->sources[binary.first].count(source))
+                                found = !result.targets.insert(binary.first).second || true;
+                        for (const auto& binary : binaries) // a new file: where it is linked now
+                            if (!found && linkedBy[binary.first].count(source.substr(source.rfind('/') + 1)))
+                                result.targets.insert(binary.first);
+                    }
                 result.compiled = static_cast<int>(own.size());
                 if (own.empty()) return result; // only tests or tools were rebuilt
                 Cache patch;
@@ -2018,6 +2307,7 @@ namespace hrcpp
             if (m_Pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
             return load(m_Pending.get());
         }
+        refreshModules();
 
         const auto now = std::chrono::steady_clock::now();
         if (!m_RestartReason.empty())
@@ -2138,10 +2428,13 @@ namespace hrcpp
             m_Error.clear();
             return false;
         }
-        if (result.patch ? !applyPatch(result.library) : !swapModule(result)) return false;
+        if (result.patch ? !applyPatch(result.library, result.targets) : !swapModule(result)) return false;
         if (m_Types) // a later change to a type this patch added must be noticed too
             for (const auto& type : result.types)
                 m_Types->layouts[type.first].insert(type.second.begin(), type.second.end());
+        if (m_Types)
+            for (const auto& object : result.starts)
+                m_Types->starts[object.first] = object.second;
         for (auto& object : m_Cache.objects)
             object.second.loaded = true;
         if (!m_ObjectDirectories.empty())
@@ -2184,10 +2477,10 @@ namespace hrcpp
             const std::uintptr_t base = detail::loadAddress(library);
             for (const detail::Symbol& symbol : detail::readSymbols(result.library))
                 if (symbol.function)
-                    m_Functions[symbol.key].push_back(
-                        {base + symbol.value, symbol.size, detail::hasRoomForJump(base + symbol.value, symbol.size)});
+                    m_Functions[symbol.key].push_back({base + symbol.value, symbol.size,
+                                                       detail::hasRoomForJump(base + symbol.value, symbol.size), 0});
                 else
-                    m_Data.insert({symbol.key, {base + symbol.value, symbol.size, false}});
+                    m_Data.insert({symbol.key, {base + symbol.value, symbol.size, false, 0}});
         }
 #endif
         announceReload();
@@ -2234,11 +2527,38 @@ namespace hrcpp
 
     // ---- Patching -----------------------------------------------------------------------------
 
-    bool HotReloader::applyPatch(const std::string& library)
+    bool HotReloader::applyPatch(const std::string& library, const std::set<int>& targets)
     {
 #ifdef __x86_64__
         const std::vector<detail::Symbol> symbols = detail::readSymbols(library);
         if (symbols.empty()) return fail("cannot patch: no symbol table (is the module being stripped?)");
+
+        // The patch finds a plugin's globals only once the plugin is visible to everyone, and a
+        // name that two binaries define would be looked up in the wrong one.
+        std::set<int> plugins, open = targets;
+        for (const LoadedModule& module : m_Modules)
+            if (module.ours && module.late) plugins.insert(module.id);
+        if (!plugins.empty())
+        {
+            std::set<std::string> names;
+            detail::readSymbols(library, nullptr, &names);
+            for (const std::string& name : names) // what the patch takes from elsewhere
+                if (m_Strong.count(name)) open.insert(m_Strong[name].begin(), m_Strong[name].end());
+            for (const detail::Symbol& symbol : symbols)
+                if (!symbol.function && symbol.strong) names.insert(symbol.key);
+            for (const std::string& name : names)
+            {
+                const auto found = m_Strong.find(name);
+                if (found == m_Strong.end() || found->second.size() < 2) continue;
+                for (int id : found->second)
+                {
+                    if (!plugins.count(id)) continue;
+                    m_RestartReason = "two loaded libraries define " + name;
+                    m_RestartSince = std::chrono::steady_clock::now();
+                    return false;
+                }
+            }
+        }
 
         // Loading a patch re-runs constructors on the globals it shares with the running code. Only
         // then are they saved: restoring would otherwise undo what other threads wrote meanwhile.
@@ -2262,6 +2582,12 @@ namespace hrcpp
                 saved.emplace_back(variable.address,
                                    std::string(reinterpret_cast<const char*>(variable.address), variable.size));
         }
+
+        std::vector<std::shared_ptr<void>> held; // and kept from closing until the jumps are in
+        for (const LoadedModule& module : m_Modules)
+            if (plugins.count(module.id) && open.count(module.id))
+                if (void* one = dlopen(module.path.c_str(), RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL))
+                    held.emplace_back(one, dlclose);
 
         void* handle = dlopen(library.c_str(), RTLD_NOW | RTLD_GLOBAL);
         if (!handle && !m_ObjectDirectories.empty()) // e.g. it needs a library that is newly linked
@@ -2289,7 +2615,8 @@ namespace hrcpp
             const std::uintptr_t address = base + symbol.value;
             if (!symbol.function)
             {
-                m_Data.insert({symbol.key, {address, symbol.size, false}}); // keeps the first, which is in use
+                // keeps the first, which is in use
+                m_Data.insert({symbol.key, {address, symbol.size, false, targets.empty() ? 0 : *targets.begin()}});
                 continue;
             }
             // hrcpp never replaces itself while it is running.
@@ -2298,10 +2625,17 @@ namespace hrcpp
             if (separator != std::string::npos &&
                 (program ? m_Ambiguous.count(symbol.key) != 0 : names[symbol.key.substr(0, separator)] > 1))
                 continue;
+            std::set<int> replaced; // in the binaries this source was built into, not in namesakes
             for (const CodeRange& copy : m_Functions[symbol.key])
-                if (copy.patchable) detail::planRedirect(copy.address, copy.size, address, writes);
-            added.emplace_back(symbol.key,
-                               CodeRange{address, symbol.size, detail::hasRoomForJump(address, symbol.size)});
+                if (copy.patchable && (targets.empty() || targets.count(copy.module)))
+                {
+                    detail::planRedirect(copy.address, copy.size, address, writes);
+                    replaced.insert(copy.module);
+                }
+            if (replaced.empty()) replaced.insert(targets.empty() ? 0 : *targets.begin()); // a new function
+            const bool room = detail::hasRoomForJump(address, symbol.size);
+            for (int id : replaced)
+                added.emplace_back(symbol.key, CodeRange{address, symbol.size, room, id});
         }
         for (const auto& function : added)
             m_Functions[function.first].push_back(function.second);

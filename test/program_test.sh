@@ -83,7 +83,7 @@ int main()
     }
 }
 END
-flags='-g -gdwarf-4 -O1 -fPIC -fpatchable-function-entry=16 -fno-inline'
+flags='-g -gdwarf-4 -O1 -fPIC -ffunction-sections -fpatchable-function-entry=16 -fno-inline'
 # Clang older than 11 has no -fsemantic-interposition and needs none.
 if echo 'int x;' | ${CXX:-g++} -fsemantic-interposition -x c++ -c - -o probe.o 2>/dev/null; then
     flags="$flags -fsemantic-interposition"
