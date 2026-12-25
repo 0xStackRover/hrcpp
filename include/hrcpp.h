@@ -816,7 +816,8 @@ namespace hrcpp
             return state;
         }
 
-        inline void parkThread(int, siginfo_t*, void* context)
+        // Not instrumented: it runs where ThreadSanitizer does not expect a signal handler.
+        __attribute__((no_sanitize_thread)) inline void parkThread(int, siginfo_t*, void* context)
         {
             const int saved = errno;
             PauseState& state = pauseState();
@@ -831,6 +832,30 @@ namespace hrcpp
             errno = saved;
         }
 
+        // ThreadSanitizer's own thread blocks every signal and never runs the program's code. A
+        // thread of the program that does so under it is left running too.
+        inline bool blocksEverything(pid_t thread)
+        {
+            char path[64] = "/proc/self/task/", text[4096];
+            char digits[16];
+            int length = 0;
+            std::size_t at = std::strlen(path);
+            for (pid_t left = thread; left > 0; left /= 10)
+                digits[length++] = static_cast<char>('0' + left % 10);
+            while (length > 0)
+                path[at++] = digits[--length];
+            std::memcpy(path + at, "/status", sizeof "/status");
+            const int file = open(path, O_RDONLY | O_CLOEXEC);
+            if (file < 0) return false;
+            const ssize_t got = read(file, text, sizeof text - 1);
+            close(file);
+            if (got <= 0) return false;
+            text[got] = '\0';
+            const char* const line = std::strstr(text, "SigBlk:");
+            const unsigned long long most = 0x3ffbfeff; // 1 to 30, but for the two nobody can block
+            return line && (std::strtoull(line + 7, nullptr, 16) & most) == most;
+        }
+
         // Signals every other thread and waits until all are parked. Returns how many were signalled,
         // or -1 if one did not stop. Always follow with resumeThreads().
         inline int pauseThreads(int& signalled)
@@ -840,11 +865,15 @@ namespace hrcpp
             struct sigaction action = {};
             action.sa_sigaction = parkThread;
             action.sa_flags = SA_SIGINFO | SA_RESTART;
-            sigaction(signal, &action, nullptr);
+            // libc's own, not a sanitizer's: ThreadSanitizer holds a signal back until the thread next
+            // calls something it watches, which a thread that is waiting or computing may never do.
+            static const auto install = reinterpret_cast<decltype(&sigaction)>(dlsym(RTLD_NEXT, "sigaction"));
+            (install ? install : &sigaction)(signal, &action, nullptr);
             state.parked = 0;
             state.resumed = 0;
             state.hold = true;
             signalled = 0;
+            static const bool sanitized = dlsym(RTLD_DEFAULT, "__tsan_func_entry") != nullptr;
 
             const pid_t process = getpid(), self = static_cast<pid_t>(syscall(SYS_gettid));
             pid_t seen[PauseState::Most];
@@ -867,6 +896,7 @@ namespace hrcpp
                         for (int i = 0; i < signalled; ++i)
                             known = known || seen[i] == thread;
                         if (known || signalled == PauseState::Most) continue;
+                        if (sanitized && blocksEverything(thread)) continue;
                         if (syscall(SYS_tgkill, process, thread, signal) != 0) continue; // just ended
                         seen[signalled++] = thread;
                         found = true;
