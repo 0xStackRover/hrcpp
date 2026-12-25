@@ -105,7 +105,7 @@ echo "ok make"
 
 # The same edits when your build tool runs by itself and hrcpp only watches.
 project external
-flags='-g -gdwarf-4 -fPIC -fpatchable-function-entry=16 -fno-inline'
+flags='-g -gdwarf-4 -fPIC -ffunction-sections -fpatchable-function-entry=16 -fno-inline'
 printf 'app: main.o world.o\n\t$(CXX) -rdynamic main.o world.o -o app\n%%.o: %%.cpp world.h\n\t$(CXX) '"$flags"' -c $< -o $@\n' > Makefile
 make -s
 setsid "$hrcpp" -o . -- ./app > out.log 2>&1 < /dev/null &
@@ -233,6 +233,61 @@ grep -q restarting out.log && { echo "FAILED: restarted"; cat out.log; exit 1; }
 stop
 echo "ok shared library"
 
+# Plugins the program opens while it runs, two of them with the same function names.
+project plugins
+for one in a b; do
+    cat > $one.cpp <<END
+static int calls;
+int ${one}_total = 0;
+extern "C" int plugin_update() { return ++calls * 0 + 1; }
+END
+done
+cat > main.cpp <<'END'
+#include <cstdio>
+#include <dlfcn.h>
+#include <unistd.h>
+
+int main()
+{
+    usleep(300000); // opened well after the start
+    void* a = dlopen("./liba.so", RTLD_NOW);
+    void* b = dlopen("./libb.so", RTLD_NOW);
+    if (!a || !b) return 1;
+    for (int tick = 0;; ++tick)
+    {
+        if (b && access("close-b", F_OK) == 0) dlclose(b), b = nullptr;
+        typedef int (*Update)();
+        const int first = reinterpret_cast<Update>(dlsym(a, "plugin_update"))();
+        const int second = b ? reinterpret_cast<Update>(dlsym(b, "plugin_update"))() : 0;
+        std::printf("plugins %d %d\n", first, second);
+        std::fflush(stdout);
+        usleep(100000);
+    }
+}
+END
+printf '.SECONDARY:\nall: app liba.so libb.so\napp: main.o\n\t$(CXX) -rdynamic main.o -o app -ldl\nlib%%.so: %%.o\n\t$(CXX) -shared $< -o $@\n%%.o: %%.cpp\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile
+printf 'watch = .\nbuild = make\nobjects = .\nrun = ./app\n' > .hrcpp
+flags='-g -gdwarf-4 -fPIC -ffunction-sections -fpatchable-function-entry=16 -fno-inline'
+if echo 'int x;' | ${CXX:-g++} -fsemantic-interposition -x c++ -c - -o probe.o 2>/dev/null; then
+    flags="$flags -fsemantic-interposition"
+fi
+rm -f probe.o
+export CXXFLAGS="$flags"
+make -s
+start
+wait_for "plugins 1 1"
+wait_for "loaded .*libb.so"
+sed -i 's/0 + 1;/0 + 5;/' a.cpp
+wait_for "plugins 5 1"
+grep -q "restarting" out.log && { echo "FAILED: restarted"; cat out.log; exit 1; }
+touch close-b
+wait_for "plugins 5 0"
+sed -i 's/0 + 5;/0 + 9;/' a.cpp
+wait_for "plugins 9 0"
+stop
+unset CXXFLAGS
+echo "ok plugins"
+
 # Objects built without the flags: say so instead of doing nothing.
 project stale
 printf 'app: main.o world.o\n\t$(CXX) main.o world.o -o app\n%%.o: %%.cpp world.h\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile
@@ -252,7 +307,7 @@ echo "ok stale objects"
 project library
 sed -i 's/    for (;;)/    hrcpp::HotReloader reloader;\n    reloader.loadConfig();\n    for (;;)/; s/        usleep(50000);/        reloader.update();\n        usleep(50000);/' main.cpp
 sed -i '1i #define HRCPP_IMPLEMENTATION\n#include "hrcpp.h"' main.cpp
-printf 'app: main.o world.o\n\t$(CXX) -rdynamic main.o world.o -o app -pthread -ldl\n%%.o: %%.cpp world.h\n\t$(CXX) -std=c++11 -g -gdwarf-4 -fPIC -fpatchable-function-entry=16 -fno-inline -I"$(HRCPP)" -c $< -o $@\n' > Makefile
+printf 'app: main.o world.o\n\t$(CXX) -rdynamic main.o world.o -o app -pthread -ldl\n%%.o: %%.cpp world.h\n\t$(CXX) -std=c++11 -g -gdwarf-4 -fPIC -ffunction-sections -fpatchable-function-entry=16 -fno-inline -I"$(HRCPP)" -c $< -o $@\n' > Makefile
 printf 'watch = .\nbuild = make HRCPP=%s\nobjects = .\n' "$include" > .hrcpp
 make -s HRCPP="$include"
 setsid ./app > out.log 2>&1 < /dev/null &
