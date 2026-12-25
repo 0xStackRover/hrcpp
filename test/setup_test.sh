@@ -233,6 +233,65 @@ grep -q restarting out.log && { echo "FAILED: restarted"; cat out.log; exit 1; }
 stop
 echo "ok shared library"
 
+# Edits a patch alone would ignore: each must still reach the running program.
+project starts
+cat > game.cpp <<'END'
+#include <string>
+#include <vector>
+static const int defaults[] = {1, 2, 3};
+std::vector<int> table(defaults, defaults + 3);
+static double same(double value)
+{
+    return value;
+}
+double scale = same(1.5);
+int speed = 5;
+inline int extra = 1;
+std::string word = "alpha";
+const char* title()
+{
+    static std::string text;
+    text = word + std::to_string(extra) + std::to_string(speed) + " " + std::to_string(table.back()) + " " +
+           std::to_string(static_cast<int>(scale * 10));
+    return text.c_str();
+}
+END
+cat > main.cpp <<'END'
+#include <cstdio>
+#include <unistd.h>
+const char* title();
+
+int main()
+{
+    for (;;)
+    {
+        std::printf("title %s\n", title());
+        std::fflush(stdout);
+        usleep(100000);
+    }
+}
+END
+printf 'app: main.o game.o\n\t$(CXX) main.o game.o -o app\n%%.o: %%.cpp\n\t$(CXX) -std=c++17 $(CXXFLAGS) -c $< -o $@\n' > Makefile
+start
+wait_for "title alpha15"
+sed -i 's/speed = 5/speed = 9/' game.cpp
+wait_for "title alpha19"
+wait_for "restarting: the starting value of speed changed"
+sed -i 's/extra = 1/extra = 4/' game.cpp
+wait_for "title alpha49"
+sed -i 's/word = "alpha"/word = "omega"/' game.cpp
+wait_for "title omega49"
+# a constant table and a number, both with zero bytes in them
+sed -i 's/{1, 2, 3}/{1, 2, 9}/' game.cpp
+wait_for "title omega49 9 15"
+sed -i 's/same(1.5)/same(2.5)/' game.cpp
+wait_for "title omega49 9 25"
+sed -i 's/title %s/now %s/' main.cpp
+wait_for "now omega49 9 25"
+wait_for "restarting: main changed"
+stop
+echo "ok starting values and main"
+
 # Plugins the program opens while it runs, two of them with the same function names.
 project plugins
 for one in a b; do
@@ -266,7 +325,7 @@ int main()
 }
 END
 printf '.SECONDARY:\nall: app liba.so libb.so\napp: main.o\n\t$(CXX) -rdynamic main.o -o app -ldl\nlib%%.so: %%.o\n\t$(CXX) -shared $< -o $@\n%%.o: %%.cpp\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile
-printf 'watch = .\nbuild = make\nobjects = .\nrun = ./app\n' > .hrcpp
+printf 'watch = .\nbuild = sleep 1; make\nobjects = .\nrun = ./app\n' > .hrcpp
 flags='-g -gdwarf-4 -fPIC -ffunction-sections -fpatchable-function-entry=16 -fno-inline'
 if echo 'int x;' | ${CXX:-g++} -fsemantic-interposition -x c++ -c - -o probe.o 2>/dev/null; then
     flags="$flags -fsemantic-interposition"
@@ -287,6 +346,72 @@ wait_for "plugins 9 0"
 stop
 unset CXXFLAGS
 echo "ok plugins"
+
+# The library's own build takes a while; a plugin closed meanwhile must not be written to.
+project closing
+cat > a.cpp <<'END'
+extern "C" int plugin_update() { return 1; }
+END
+cat > main.cpp <<'END'
+#define HRCPP_IMPLEMENTATION
+#include "hrcpp.h"
+#include <cstdio>
+#include <dlfcn.h>
+#include <unistd.h>
+
+int main()
+{
+    hrcpp::HotReloader reloader;
+    if (!reloader.loadConfig()) return 1;
+    reloader.update(); // attaches, so that what is opened next is a plugin
+    void* a = dlopen("./liba.so", RTLD_NOW);
+    for (;;)
+    {
+        reloader.update();
+        if (a && access("close-a", F_OK) == 0) dlclose(a), a = nullptr;
+        std::printf("open %d\n", a ? reinterpret_cast<int (*)()>(dlsym(a, "plugin_update"))() : 0);
+        std::fflush(stdout);
+        usleep(100000);
+    }
+}
+END
+printf '.SECONDARY:\nall: app liba.so\napp: main.o\n\t$(CXX) -rdynamic main.o -o app -pthread -ldl\nlib%%.so: %%.o\n\t$(CXX) -shared $< -o $@\n%%.o: %%.cpp\n\t$(CXX) -std=c++11 -I$(HRCPP) $(CXXFLAGS) -c $< -o $@\n' > Makefile
+printf 'watch = .\nbuild = sleep 2; make HRCPP=%s\nobjects = .\n' "$include" > .hrcpp
+export CXXFLAGS="$flags"
+make -s HRCPP="$include"
+setsid ./app > out.log 2>&1 < /dev/null &
+group=$!
+wait_for "open 1"
+wait_for "loaded .*liba.so"
+sed -i 's/return 1;/return 7;/' a.cpp
+wait_for "changed ./a.cpp"
+touch close-a
+wait_for "patched"
+wait_for "unloaded"
+# Forgotten first: its old address may hold something else by now, such as the patch itself.
+[ "$(grep -o 'unloaded\|patched' out.log | head -1)" = unloaded ] ||
+    { echo "FAILED: patched a closed library"; cat out.log; exit 1; }
+sleep 1
+kill -0 "$group" 2>/dev/null || { echo "FAILED: crashed"; cat out.log; exit 1; }
+stop
+unset CXXFLAGS
+echo "ok closed during build"
+
+# A global that two plugins both define cannot be told apart: restart, never patch the wrong one.
+cd "$dir/plugins"
+rm -f close-b *.o *.so app
+sed -i 's/^int [ab]_total = 0;/int shared_total = 0;/; s/return ++calls \* 0 + [0-9]*;/return ++calls * 0 + 1 + shared_total;/' a.cpp b.cpp
+export CXXFLAGS="$flags"
+make -s
+start
+wait_for "plugins 1 1"
+wait_for "loaded .*libb.so"
+sed -i 's/0 + 1 + /0 + 2 + /' a.cpp
+wait_for "restarting: two loaded libraries define shared_total"
+wait_for "plugins 2 1"
+stop
+unset CXXFLAGS
+echo "ok namesakes"
 
 # Objects built without the flags: say so instead of doing nothing.
 project stale

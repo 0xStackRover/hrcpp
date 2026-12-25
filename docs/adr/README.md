@@ -14,3 +14,5 @@ number; do not rewrite an accepted one, supersede it.
 - [0009. One engine for the command and the library](0009-one-engine-two-entry-points.md)
 - [0010. Log to stderr, one line per event](0010-log-to-stderr.md)
 - [0011. Accept every edit: patch when safe, otherwise restart](0011-patch-or-restart.md)
+- [0012. Patch plugins, one set of binaries per source](0012-plugins.md)
+- [0013. Restart for edits a patch would not show](0013-restart-for-silent-edits.md)

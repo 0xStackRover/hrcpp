@@ -280,6 +280,7 @@ namespace hrcpp
         std::vector<LoadedModule> m_Modules;
         std::map<std::string, std::set<int>> m_Strong;
         std::uint64_t m_ModulesSeen = 0; // the loader's count of opens and closes
+        std::set<int> m_Closed;          // binaries whose types are no longer wanted
         int m_LastModule = 0;
 
         int m_Builds = 0;
@@ -651,6 +652,18 @@ namespace hrcpp
             bool strong;   // global and not weak: meant to be defined once
         };
 
+        // False for a file cut short, such as one a linker is still writing.
+        inline bool sectionsFit(const std::vector<Elf64_Shdr>& sections, const Elf64_Ehdr& header, std::size_t size)
+        {
+            if (header.e_shstrndx >= sections.size()) return false;
+            for (const Elf64_Shdr& section : sections)
+                if (section.sh_link >= sections.size() ||
+                    (section.sh_type != SHT_NOBITS &&
+                     (section.sh_offset > size || section.sh_size > size - section.sh_offset)))
+                    return false;
+            return true;
+        }
+
         // Defined functions and global data of a library this process just linked.
         inline std::vector<Symbol> readSymbols(const std::string& path, std::set<std::string>* sources = nullptr,
                                                std::set<std::string>* undefined = nullptr)
@@ -663,6 +676,7 @@ namespace hrcpp
             std::vector<Elf64_Shdr> sections(header.e_shnum);
             if (header.e_shoff + sections.size() * sizeof(Elf64_Shdr) > file.size()) return symbols;
             std::memcpy(sections.data(), file.data() + header.e_shoff, sections.size() * sizeof(Elf64_Shdr));
+            if (!sectionsFit(sections, header, file.size())) return symbols;
             const char* sectionNames = file.data() + sections[header.e_shstrndx].sh_offset;
 
             for (const Elf64_Shdr& table : sections)
@@ -1194,6 +1208,13 @@ namespace hrcpp
         // different number for that name.
         using Starts = std::map<std::string, std::size_t>;
 
+        inline bool isStartup(const std::string& function) // runs the constructors of a file's globals
+        {
+            return function.compare(0, 15, "_GLOBAL__sub_I_") == 0 ||
+                   function.find("__static_initialization_and_destruction") != std::string::npos ||
+                   function.compare(0, 21, "__cxx_global_var_init") == 0;
+        }
+
         inline Starts readStarts(const std::string& object)
         {
             Starts starts;
@@ -1204,6 +1225,7 @@ namespace hrcpp
             if (header.e_shoff + header.e_shnum * sizeof(Elf64_Shdr) > file.size()) return starts;
             std::vector<Elf64_Shdr> sections(header.e_shnum);
             std::memcpy(sections.data(), file.data() + header.e_shoff, sections.size() * sizeof(Elf64_Shdr));
+            if (!sectionsFit(sections, header, file.size())) return starts;
             const char* const sectionNames = file.data() + sections[header.e_shstrndx].sh_offset;
             for (const Elf64_Shdr& table : sections)
             {
@@ -1214,6 +1236,7 @@ namespace hrcpp
 
                 // What a relocation points at, by content where the place in the file may move.
                 const auto target = [&](const Elf64_Rela& fix) -> std::string {
+                    if (ELF64_R_SYM(fix.r_info) >= symbols.size()) return "";
                     const Elf64_Sym& symbol = symbols[ELF64_R_SYM(fix.r_info)];
                     if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx >= sections.size())
                         return names + symbol.st_name;
@@ -1229,7 +1252,16 @@ namespace hrcpp
                     const char* const data = file.data() + in.sh_offset + at;
                     if (in.sh_entsize && !(in.sh_flags & SHF_STRINGS))
                         return std::string(data, std::min<std::size_t>(in.sh_entsize, in.sh_size - at));
-                    return std::string(data, strnlen(data, in.sh_size - at));
+                    // A named constant, such as a table: all of it, and which part is meant.
+                    for (const Elf64_Sym& named : symbols)
+                        if (named.st_shndx == symbol.st_shndx && ELF64_ST_TYPE(named.st_info) == STT_OBJECT &&
+                            at >= named.st_value && at - named.st_value < named.st_size &&
+                            named.st_size <= in.sh_size - named.st_value)
+                            return std::to_string(at - named.st_value) + ":" +
+                                   std::string(file.data() + in.sh_offset + named.st_value, named.st_size);
+                    // Unnamed: a string, or a number, which may well start with zero bytes.
+                    const std::size_t text = strnlen(data, in.sh_size - at);
+                    return std::string(data, std::max(text, std::min<std::size_t>(8, in.sh_size - at)));
                 };
 
                 for (const Elf64_Sym& symbol : symbols)
@@ -1238,10 +1270,14 @@ namespace hrcpp
                     const std::string name = names + symbol.st_name;
                     const Elf64_Shdr& in = sections[symbol.st_shndx];
                     const int type = ELF64_ST_TYPE(symbol.st_info);
-                    // Weak data, vtables and type information are the compiler's own.
-                    const bool global = type == STT_OBJECT && ELF64_ST_BIND(symbol.st_info) == STB_GLOBAL &&
-                                        name.compare(0, 3, "_ZT") != 0;
-                    if (!global && !(type == STT_FUNC && name == "main")) continue;
+                    // Vtables, type information and guards are the compiler's own. Globals built by a
+                    // constructor start in the functions the compiler writes for that.
+                    const bool global = type == STT_OBJECT && ELF64_ST_BIND(symbol.st_info) != STB_LOCAL &&
+                                        name.compare(0, 3, "_ZT") != 0 && name.compare(0, 4, "_ZGV") != 0 &&
+                                        name.compare(0, 3, "DW.") != 0;
+                    const bool startup = type == STT_FUNC && isStartup(name);
+                    if (!global && !startup && !(type == STT_FUNC && name == "main")) continue;
+                    if (symbol.st_value > in.sh_size || symbol.st_size > in.sh_size - symbol.st_value) continue;
                     std::string content = std::to_string(symbol.st_size) + ":";
                     if (in.sh_type != SHT_NOBITS)
                         content.append(file, in.sh_offset + symbol.st_value, symbol.st_size);
@@ -1373,8 +1409,9 @@ namespace hrcpp
 
         struct ProgramTypes // what the running program was built from
         {
-            Layouts layouts;
-            std::vector<Unit> units;
+            std::map<int, Layouts> layouts; // of each binary
+            std::map<int, Layouts> patched; // added by patches; never touched by the reading thread
+            std::map<int, std::vector<Unit>> units;
             bool broken;                                  // part of it could not be read
             std::map<int, std::set<std::string>> sources; // of each binary, from its debug information
             std::map<std::string, Starts> starts;         // of each object file, as it is running
@@ -1574,7 +1611,8 @@ namespace hrcpp
             for (const detail::Entry& entry : detail::list(current.path))
             {
                 const std::string name = entry.path.substr(entry.path.rfind('/') + 1);
-                if (std::find(excluded.begin(), excluded.end(), name) != excluded.end()) continue;
+                // Hidden ones are skipped, as the hrcpp command does.
+                if (name[0] == '.' || std::find(excluded.begin(), excluded.end(), name) != excluded.end()) continue;
                 if (entry.directory)
                 {
                     if (current.recursive && !detail::isBuildTree(entry.path))
@@ -2042,22 +2080,31 @@ namespace hrcpp
             if (held) dlclose(held);
         }
         if (binaries.empty()) return patchable;
+        const std::set<int> closed = m_Closed;
+        m_Closed.clear();
         const std::shared_ptr<detail::ProgramTypes> types = m_Types;
         const std::shared_future<void> previous = *m_Reading;
-        *m_Reading = std::async(std::launch::async, [binaries, types, previous]() {
+        *m_Reading = std::async(std::launch::async, [binaries, closed, types, previous]() {
                          previous.wait();
                          const auto start = std::chrono::steady_clock::now();
+                         for (int id : closed)
+                         {
+                             types->layouts.erase(id);
+                             types->units.erase(id);
+                             types->sources.erase(id);
+                         }
+                         std::size_t count = 0;
                          for (const auto& binary : binaries)
                          {
-                             std::vector<detail::Unit> units;
-                             detail::readLayouts(binary.second, types->layouts, &units, &types->broken);
+                             std::vector<detail::Unit>& units = types->units[binary.first];
+                             detail::readLayouts(binary.second, types->layouts[binary.first], &units, &types->broken);
                              for (const detail::Unit& unit : units)
                                  types->sources[binary.first].insert(unit.source);
-                             types->units.insert(types->units.end(), units.begin(), units.end());
+                             count += types->layouts[binary.first].size();
                          }
                          const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - start);
-                         detail::note("read " + std::to_string(types->layouts.size()) + " types of the program in " +
+                         detail::note("read " + std::to_string(count) + " types of the program in " +
                                       std::to_string(took.count()) + " ms");
                      }).share();
 #else
@@ -2087,6 +2134,8 @@ namespace hrcpp
                 ++data;
         for (auto& name : m_Strong)
             name.second.erase(id);
+        m_Closed.insert(id);
+        if (m_Types) m_Types->patched.erase(id);
     }
 
     // Notices the plugins the program has opened or closed since the last look.
@@ -2197,7 +2246,18 @@ namespace hrcpp
                     detail::readSymbols(binary.second, &linkedBy[binary.first]);
                     linked.insert(linkedBy[binary.first].begin(), linkedBy[binary.first].end());
                 }
-                const std::vector<std::string> own = detail::ownObjects(rebuilt, program->units, linked);
+                detail::Layouts layouts; // of what is loaded now
+                std::vector<detail::Unit> units;
+                for (const auto& binary : binaries)
+                {
+                    for (const detail::Layouts* known :
+                         {&program->layouts[binary.first], &program->patched[binary.first]})
+                        for (const auto& type : *known)
+                            layouts[type.first].insert(type.second.begin(), type.second.end());
+                    const std::vector<detail::Unit>& more = program->units[binary.first];
+                    units.insert(units.end(), more.begin(), more.end());
+                }
+                const std::vector<std::string> own = detail::ownObjects(rebuilt, units, linked);
                 for (const std::string& object : own)
                     for (const auto& built : rebuilt)
                     {
@@ -2206,7 +2266,10 @@ namespace hrcpp
                         bool found = false;
                         for (const auto& binary : binaries)
                             if (program->sources[binary.first].count(source))
-                                found = !result.targets.insert(binary.first).second || true;
+                            {
+                                result.targets.insert(binary.first);
+                                found = true;
+                            }
                         for (const auto& binary : binaries) // a new file: where it is linked now
                             if (!found && linkedBy[binary.first].count(source.substr(source.rfind('/') + 1)))
                                 result.targets.insert(binary.first);
@@ -2216,7 +2279,7 @@ namespace hrcpp
                 Cache patch;
                 for (const std::string& object : own)
                 {
-                    const std::string type = detail::changedLayout(program->layouts, typesOf[object]);
+                    const std::string type = detail::changedLayout(layouts, typesOf[object]);
                     if (!type.empty())
                     {
                         result.restart = "the layout of " + type + " changed";
@@ -2231,8 +2294,9 @@ namespace hrcpp
                     detail::Starts& now = result.starts[object] = detail::readStarts(object);
                     const std::string name = detail::changedStart(program->starts[object], now);
                     if (name.empty()) continue;
-                    result.restart = name == "main" ? "main changed, and it is already running"
-                                                    : "the starting value of " + name + " changed";
+                    result.restart = name == "main"            ? "main changed, and it is already running"
+                                     : detail::isStartup(name) ? "how a global is initialised changed"
+                                                               : "the starting value of " + name + " changed";
                     return result;
                 }
                 result.library = job.directory + "/" + job.name + ".so";
@@ -2429,13 +2493,16 @@ namespace hrcpp
             m_Error.clear();
             return false;
         }
+        if (!m_ObjectDirectories.empty()) refreshModules(); // one may have closed while the build ran
         if (result.patch ? !applyPatch(result.library, result.targets) : !swapModule(result)) return false;
-        if (m_Types) // a later change to a type this patch added must be noticed too
-            for (const auto& type : result.types)
-                m_Types->layouts[type.first].insert(type.second.begin(), type.second.end());
-        if (m_Types)
+        if (m_Types) // a later change to what this patch brought must be noticed too
+        {
+            for (int id : result.targets)
+                for (const auto& type : result.types)
+                    m_Types->patched[id][type.first].insert(type.second.begin(), type.second.end());
             for (const auto& object : result.starts)
                 m_Types->starts[object.first] = object.second;
+        }
         for (auto& object : m_Cache.objects)
             object.second.loaded = true;
         if (!m_ObjectDirectories.empty())
@@ -2628,7 +2695,7 @@ namespace hrcpp
                 continue;
             std::set<int> replaced; // in the binaries this source was built into, not in namesakes
             for (const CodeRange& copy : m_Functions[symbol.key])
-                if (copy.patchable && (targets.empty() || targets.count(copy.module)))
+                if (copy.patchable && (!program || targets.count(copy.module)))
                 {
                     detail::planRedirect(copy.address, copy.size, address, writes);
                     replaced.insert(copy.module);
