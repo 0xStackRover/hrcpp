@@ -173,13 +173,28 @@ namespace
         return exists("Makefile") || exists("makefile") || exists("GNUmakefile");
     }
 
+    // The compiler this project's Makefile uses, so that adding flags does not change it.
+    std::string makeVariable(const std::string& name, const std::string& fallback)
+    {
+        const char* temp = std::getenv("TMPDIR");
+        std::string file = std::string(temp && *temp ? temp : "/tmp") + "/hrcpp-make-XXXXXX";
+        const int created = mkstemp(&file[0]);
+        if (created < 0) return fallback;
+        close(created);
+        const std::string rule = "hrcpp-print:;@echo '$(" + name + ")'";
+        const bool ok = hrcpp::detail::execute({"make", "-s", "--eval", rule, "hrcpp-print"}, file);
+        std::string value = hrcpp::detail::readFile(file);
+        unlink(file.c_str());
+        value.erase(value.find_last_not_of(" \r\n") + 1);
+        const bool plain = value.find_first_of("\n\"`$\\") == std::string::npos;
+        return ok && plain && !value.empty() ? value : fallback;
+    }
+
     // What patching needs from the compiler, checked against the compiler that will be used.
-    std::string patchFlags()
+    std::string patchFlags(const std::string& compiler)
     {
         std::string flags = "-g -fPIC -fpatchable-function-entry=16 -fno-inline";
-        const char* compiler = std::getenv("CXX");
-        const std::string probe = std::string(compiler && *compiler ? compiler : "c++") +
-                                  " -Werror -fsemantic-interposition -x c++ -E /dev/null";
+        const std::string probe = compiler + " -Werror -fsemantic-interposition -x c++ -E /dev/null";
         if (hrcpp::detail::execute({"/bin/sh", "-c", probe}, "/dev/null")) flags += " -fsemantic-interposition";
         return flags;
     }
@@ -192,17 +207,19 @@ namespace
         if (exists("build.zig")) return "build = zig build\nrun = zig build run\n";
         if (exists("CMakeLists.txt"))
         {
-            const std::string flags = patchFlags();
+            const char* compiler = std::getenv("CXX");
+            const std::string flags = "-O2 " + patchFlags(compiler && *compiler ? compiler : "c++");
             return "# A build directory of hrcpp's own, so that yours stays as it is.\n"
-                   "build = cmake -S . -B .hrcpp-build -DCMAKE_BUILD_TYPE=Debug \"-DCMAKE_C_FLAGS=" +
+                   "build = cmake -S . -B .hrcpp-build \"-DCMAKE_C_FLAGS=" +
                    flags + "\" \"-DCMAKE_CXX_FLAGS=" + flags +
                    "\" -DCMAKE_EXE_LINKER_FLAGS=-rdynamic && cmake --build .hrcpp-build -j\n"
                    "objects = .hrcpp-build\n";
         }
         if (hasMakefile())
         {
-            const std::string flags = patchFlags() + " -rdynamic";
-            return "build = make -j CC=\"${CC:-cc} " + flags + "\" CXX=\"${CXX:-c++} " + flags + "\"\nobjects = .\n";
+            const std::string cc = makeVariable("CC", "cc"), cxx = makeVariable("CXX", "c++");
+            const std::string flags = patchFlags(cxx) + " -rdynamic";
+            return "build = make -j CC=\"" + cc + " " + flags + "\" CXX=\"" + cxx + " " + flags + "\"\nobjects = .\n";
         }
         return "";
     }
@@ -349,13 +366,6 @@ namespace
                                  << std::string(static_cast<std::size_t>(++builds), '.');
     }
 
-    bool isBuildFile(const std::string& path)
-    {
-        const std::string name = path.substr(path.rfind('/') + 1);
-        return name == "CMakeLists.txt" || name == "Makefile" || name == "makefile" || name == "GNUmakefile" ||
-               hrcpp::detail::hasExtension(path, " .cmake ");
-    }
-
     // Loads the helper into the program only: not into the build command or the command itself.
     pid_t startProgram(const Options& options)
     {
@@ -369,7 +379,10 @@ namespace
         setenv("LD_PRELOAD", (before.empty() ? helper : before + ":" + helper).c_str(), 1);
         setenv("HRCPP_OBJECTS", objects.c_str(), 1);
         if (!g_Trigger.empty()) setenv("HRCPP_TRIGGER", g_Trigger.c_str(), 1);
+        char directory[4096]; // the helper speaks up about a program from here that it cannot patch
+        if (getcwd(directory, sizeof directory)) setenv("HRCPP_PROJECT", directory, 1);
         const pid_t child = start(options.program);
+        unsetenv("HRCPP_PROJECT");
         if (preload)
             setenv("LD_PRELOAD", before.c_str(), 1);
         else
@@ -431,9 +444,7 @@ namespace
                 const auto started = std::chrono::steady_clock::now();
                 // Right after setup, make must rebuild what it built without the patching flags.
                 const bool succeeded =
-                    build((fresh || buildChanged) && hasMakefile() && options.command.compare(0, 5, "make ") == 0
-                              ? options.command + " -B"
-                              : options.command);
+                    build(fresh || buildChanged ? hrcpp::detail::fullRebuild(options.command) : options.command);
                 if (succeeded)
                 {
                     fresh = false;
@@ -495,7 +506,7 @@ namespace
             for (const auto& file : files)
             {
                 const auto before = built.find(file.first);
-                if ((before == built.end() || before->second != file.second) && isBuildFile(file.first))
+                if ((before == built.end() || before->second != file.second) && hrcpp::detail::isBuildFile(file.first))
                     buildChanged = true;
             }
             built = files;

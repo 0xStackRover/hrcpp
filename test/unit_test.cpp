@@ -161,6 +161,30 @@ static void layouts()
     CHECK(!detail::parseLayouts(nothing, types));
 }
 
+#ifdef __x86_64__
+static void roomForJump()
+{
+    const auto room = [](std::initializer_list<unsigned char> start) {
+        unsigned char code[32] = {};
+        std::copy(start.begin(), start.end(), code);
+        return detail::hasRoomForJump(reinterpret_cast<std::uintptr_t>(code), sizeof code);
+    };
+    // GCC writes sixteen single no-ops, Clang a few long ones.
+    CHECK(room({0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90}));
+    CHECK(room({0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, 0x0f, 0x1f, 0x44, 0, 0}));
+    CHECK(!room({0x90, 0xc3}));          // one no-op, as in hand-written system code
+    CHECK(!room({0x0f, 0x1f, 0, 0x55})); // alignment
+}
+#endif
+
+static void ownObjects()
+{
+    const std::vector<detail::Unit> program = {{"/p/main.cpp", "-O1"}, {"/p/a.cpp", "-O1"}};
+    const std::vector<std::pair<std::string, detail::Unit>> rebuilt = {
+        {"test/a.o", {"/p/a.cpp", "-O0"}}, {"app/a.o", {"/p/a.cpp", "-O1"}}, {"new.o", {"/p/new.cpp", "-O1"}}};
+    CHECK((detail::ownObjects(rebuilt, program) == std::vector<std::string>{"app/a.o", "new.o"}));
+}
+
 int main()
 {
     paths();
@@ -171,5 +195,9 @@ int main()
     delays();
     logColors();
     layouts();
+    ownObjects();
+#ifdef __x86_64__
+    roomForJump();
+#endif
     std::puts("OK");
 }

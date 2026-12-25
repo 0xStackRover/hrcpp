@@ -4,6 +4,7 @@
 # code is patched in, anything that cannot be patched restarts the program with its saved state.
 set -eu
 hrcpp=$(realpath "$1")
+include=$(cd "$(dirname "$0")/../include" && pwd)
 dir=$(mktemp -d)
 export TMPDIR="$dir"
 group=
@@ -120,11 +121,58 @@ wait_for "^restored [0-9]\{4,\}"
 stop
 echo "ok external build"
 
+# Objects built without the flags: say so instead of doing nothing.
+project stale
+printf 'app: main.o world.o\n\t$(CXX) main.o world.o -o app\n%%.o: %%.cpp world.h\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile
+make -s
+printf 'watch = .\nbuild = make\nobjects = .\nrun = ./app\n' > .hrcpp
+start
+wait_for "error: .*app was not built for patching"
+stop
+# and the Makefile's own compiler is kept
+rm .hrcpp
+sed -i '1i CXX = c++ -DKEPT' Makefile
+"$hrcpp" init > /dev/null
+grep -q 'CXX="c++ -DKEPT -g' .hrcpp || { echo "FAILED: compiler replaced"; cat .hrcpp; exit 1; }
+echo "ok stale objects"
+
+# The library with a build command: a build file change means build it all and start over.
+project library
+sed -i 's/    for (;;)/    hrcpp::HotReloader reloader;\n    reloader.loadConfig();\n    for (;;)/; s/        usleep(50000);/        reloader.update();\n        usleep(50000);/' main.cpp
+sed -i '1i #define HRCPP_IMPLEMENTATION\n#include "hrcpp.h"' main.cpp
+printf 'app: main.o world.o\n\t$(CXX) -rdynamic main.o world.o -o app -pthread -ldl\n%%.o: %%.cpp world.h\n\t$(CXX) -std=c++11 -g -fPIC -fpatchable-function-entry=16 -fno-inline -I"$(HRCPP)" -c $< -o $@\n' > Makefile
+printf 'watch = .\nbuild = make HRCPP=%s\nobjects = .\n' "$include" > .hrcpp
+make -s HRCPP="$include"
+setsid ./app > out.log 2>&1 < /dev/null &
+group=$!
+wait_for "^tick 20 "
+echo '# changed' >> Makefile
+wait_for "restarting: the build files changed"
+stop
+echo "ok library build files"
+
 if command -v cmake > /dev/null; then
     project cmake
     printf 'cmake_minimum_required(VERSION 3.10)\nproject(game CXX)\nadd_executable(app main.cpp world.cpp)\n' > CMakeLists.txt
     start
     edits
+    # a type a patch brought in is watched too
+    printf '#include "world.h"\nstruct Item { int a; };\nstatic Item* item = new Item();\nint advance(World& w) { return w.ticks += 1 + item->a; }\n' > world.cpp
+    wait_for "changed ./world.cpp"
+    sleep 3
+    printf '#include "world.h"\nstruct Item { double pad[8]; int a; };\nstatic Item* item = new Item();\nint advance(World& w) { return w.ticks += 2 + item->a; }\n' > world.cpp
+    wait_for "restarting: the layout of Item changed"
+    stop
+    # a second program in the project, sharing a header: its main() stays out of the patch
+    printf '#include "world.h"\nint main() { return 0; }\n' > check.cpp
+    echo 'add_executable(check check.cpp)' >> CMakeLists.txt
+    echo 'run = .hrcpp-build/app' >> .hrcpp
+    start
+    wait_for "^tick 20 "
+    printf '// both include this\n' >> world.h
+    wait_for "patched [12] object"
+    ! grep -qE "compile failed|multiple definition|restarting" out.log || { echo "FAILED: second program"; exit 1; }
+    [ "$(grep -c 'attached:' out.log)" = 1 ] || { echo "FAILED: the helper attached elsewhere"; exit 1; }
     stop
     [ ! -e app ] && [ ! -d build ] || { echo "FAILED: built outside .hrcpp-build"; exit 1; }
     echo "ok cmake"
