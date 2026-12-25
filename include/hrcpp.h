@@ -322,6 +322,7 @@ namespace hrcpp
 #define HRCPP_IMPLEMENTATION_DONE
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -329,6 +330,7 @@ namespace hrcpp
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -1076,7 +1078,7 @@ namespace hrcpp
             std::string source, flags;
         };
 
-        struct Die // one debug information entry, as readelf prints it
+        struct Die // one debug information entry
         {
             int depth;
             std::size_t offset, type;
@@ -1151,86 +1153,6 @@ namespace hrcpp
                 if (isRecord(dies[i]) && !dies[i].declaration && !names[i].empty())
                     layouts[names[i]].insert(members(i));
             dies.clear();
-        }
-
-        // Reads the output of "readelf --debug-dump=info". False when there is no debug information.
-        // An old readelf loses its place in newer DWARF and prints nonsense, seen as a negative
-        // depth: then nothing it says can be trusted, and `broken` is set.
-        inline bool parseLayouts(std::istream& dump, Layouts& layouts, std::vector<Unit>* units = nullptr,
-                                 bool* broken = nullptr)
-        {
-            std::vector<Die> dies;
-            bool any = false;
-            std::string name, directory, flags; // of the unit being read
-            const auto endUnit = [&]() {
-                if (units && !name.empty())
-                    units->push_back({name[0] == '/' || directory.empty() ? name : directory + "/" + name, flags});
-                name.clear();
-                directory.clear();
-                flags.clear();
-            };
-            for (std::string line; std::getline(dump, line);)
-            {
-                const std::size_t tag = line.find("(DW_TAG_");
-                if (tag != std::string::npos && line.find(">: Abbrev Number:") != std::string::npos)
-                {
-                    const std::size_t open = line.find('<'), middle = line.find("><", open);
-                    if (middle == std::string::npos) continue;
-                    Die die = {std::atoi(line.c_str() + open + 1),
-                               std::strtoul(line.c_str() + middle + 2, nullptr, 16),
-                               0,
-                               line.substr(tag + 8, line.find(')', tag) - tag - 8),
-                               "",
-                               "",
-                               "",
-                               "",
-                               "",
-                               "",
-                               false};
-                    if (die.depth < 0 || die.depth > 1000)
-                    {
-                        if (broken) *broken = true;
-                        return false;
-                    }
-                    if (die.depth == 0)
-                    {
-                        endUnit();
-                        addLayouts(dies, layouts);
-                        any = true;
-                    }
-                    dies.push_back(die);
-                    continue;
-                }
-                const std::size_t attribute = line.find("DW_AT_");
-                const std::size_t colon = line.find(": ", attribute);
-                if (attribute == std::string::npos || colon == std::string::npos || dies.empty()) continue;
-                const std::string key =
-                    line.substr(attribute + 6, line.find_first_of(" \t:", attribute) - attribute - 6);
-                std::string value = line.substr(colon + 2);
-                if (value.compare(0, 1, "(") == 0 && value.find("): ") != std::string::npos)
-                    value = value.substr(value.find("): ") + 3); // "(indirect string, offset: 0x1): name"
-                while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
-                    value.pop_back();
-                Die& die = dies.back();
-                if (die.depth == 0)
-                {
-                    if (key == "name") name = value;
-                    if (key == "comp_dir") directory = value;
-                    if (key == "producer") flags = value;
-                }
-                if (key == "name") die.name = value;
-                if (key == "byte_size") die.size = value;
-                if (key == "data_member_location") die.location = value;
-                if (key == "vtable_elem_location") die.slot = value;
-                if (key == "bit_size" || key == "bit_offset" || key == "data_bit_offset") die.bits += "," + value;
-                if (key == "upper_bound" || key == "count") die.count = value;
-                if (key == "declaration") die.declaration = true;
-                if (key == "type" && value.compare(0, 3, "<0x") == 0)
-                    die.type = std::strtoul(value.c_str() + 1, nullptr, 16);
-            }
-            endUnit();
-            addLayouts(dies, layouts);
-            return any;
         }
 
         // What a running program does not take from a patch: main, which never starts over, and the
@@ -1421,61 +1343,445 @@ namespace hrcpp
             return "";
         }
 
-        class PipeBuffer : public std::streambuf // the read end of a pipe, as a stream
+        // The debug sections of a program or object file. An object file's are relocated, as the
+        // linker would have done, into copies.
+        struct Dwarf
         {
-          public:
-            explicit PipeBuffer(int file) : m_File(file) {}
-
-          protected:
-            int_type underflow() override
-            {
-                ssize_t got;
-                do
-                    got = read(m_File, m_Data, sizeof m_Data);
-                while (got < 0 && errno == EINTR);
-                if (got <= 0) return traits_type::eof();
-                setg(m_Data, m_Data, m_Data + got);
-                return traits_type::to_int_type(*gptr());
-            }
-
-          private:
-            int m_File;
-            char m_Data[65536];
+            std::string info, abbrev, strings, lineStrings, stringOffsets;
         };
 
-        // shortcut: asks readelf (part of binutils, next to every compiler) and reads its text as
-        // it comes; parse DWARF here if attaching to a very large program takes too long.
-        inline bool readLayouts(const std::string& binary, Layouts& layouts, std::vector<Unit>* units = nullptr,
-                                bool* broken = nullptr)
+        // False when the file has no debug information. `broken` is set when it has some that
+        // cannot be read here, such as a compressed one (-gz).
+        inline bool readDwarf(const std::string& path, Dwarf& dwarf, bool& broken)
         {
-            int ends[2];
-            if (pipe2(ends, O_CLOEXEC) != 0) return false; // no other child may hold the write end
-            std::vector<std::string> words = {"readelf", "--debug-dump=info", "--wide", binary};
-            std::vector<char*> argv;
-            for (std::string& word : words)
-                argv.push_back(&word[0]);
-            argv.push_back(nullptr);
-            posix_spawn_file_actions_t actions;
-            posix_spawn_file_actions_init(&actions);
-            posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
-            posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
-            pid_t child = 0;
-            const int error = posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ);
-            posix_spawn_file_actions_destroy(&actions);
-            close(ends[1]);
-            bool found = false;
-            if (error == 0)
+            std::ifstream file(path, std::ios::binary);
+            Elf64_Ehdr header;
+            if (!file.read(reinterpret_cast<char*>(&header), sizeof header) ||
+                std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 || header.e_ident[EI_CLASS] != ELFCLASS64)
+                return false;
+            file.seekg(0, std::ios::end);
+            const std::size_t size = static_cast<std::size_t>(file.tellg());
+            std::vector<Elf64_Shdr> sections(header.e_shnum);
+            const auto load = [&](void* into, std::size_t offset, std::size_t length) {
+                if (offset > size || length > size - offset) return false;
+                file.seekg(static_cast<std::streamoff>(offset));
+                return static_cast<bool>(file.read(static_cast<char*>(into), static_cast<std::streamsize>(length)));
+            };
+            const auto contents = [&](const Elf64_Shdr& section, std::string& into) {
+                if (section.sh_offset > size || section.sh_size > size - section.sh_offset) return false;
+                into.resize(section.sh_size);
+                return into.empty() || load(&into[0], section.sh_offset, into.size());
+            };
+            std::string names;
+            if (sections.empty() || !load(sections.data(), header.e_shoff, sections.size() * sizeof(Elf64_Shdr)) ||
+                header.e_shstrndx >= sections.size() || !contents(sections[header.e_shstrndx], names))
+                return false;
+
+            std::map<std::size_t, std::string*> wanted; // by section number
+            for (std::size_t i = 0; i < sections.size(); ++i)
             {
-                PipeBuffer buffer(ends[0]);
-                std::istream dump(&buffer);
-                found = parseLayouts(dump, layouts, units, broken);
-                dump.ignore(std::numeric_limits<std::streamsize>::max()); // or readelf blocks on a full pipe
-                while (waitpid(child, nullptr, 0) < 0 && errno == EINTR)
+                const std::string name = sections[i].sh_name < names.size() ? names.c_str() + sections[i].sh_name : "";
+                std::string* const into = name == ".debug_info"          ? &dwarf.info
+                                          : name == ".debug_abbrev"      ? &dwarf.abbrev
+                                          : name == ".debug_str"         ? &dwarf.strings
+                                          : name == ".debug_line_str"    ? &dwarf.lineStrings
+                                          : name == ".debug_str_offsets" ? &dwarf.stringOffsets
+                                                                         : nullptr;
+                if (!into) continue;
+                // shortcut: one section of each name, as without -fdebug-types-section.
+                if ((sections[i].sh_flags & SHF_COMPRESSED) || !into->empty() || !contents(sections[i], *into))
                 {
+                    broken = true;
+                    return false;
+                }
+                wanted[i] = into;
+            }
+            if (header.e_type == ET_REL)
+                for (const Elf64_Shdr& fixes : sections)
+                {
+                    const auto target = wanted.find(fixes.sh_info);
+                    if (fixes.sh_type != SHT_RELA || target == wanted.end() || fixes.sh_link >= sections.size())
+                        continue;
+                    std::string table, entries;
+                    if (!contents(sections[fixes.sh_link], table) || !contents(fixes, entries))
+                    {
+                        broken = true;
+                        return false;
+                    }
+                    std::string& into = *target->second;
+                    for (std::size_t i = 0; i + sizeof(Elf64_Rela) <= entries.size(); i += sizeof(Elf64_Rela))
+                    {
+                        Elf64_Rela fix;
+                        std::memcpy(&fix, entries.data() + i, sizeof fix);
+                        const std::size_t at = ELF64_R_SYM(fix.r_info) * sizeof(Elf64_Sym);
+                        const std::size_t width = ELF64_R_TYPE(fix.r_info) == R_X86_64_64   ? 8
+                                                  : ELF64_R_TYPE(fix.r_info) == R_X86_64_32 ? 4
+                                                                                            : 0;
+                        if (!width || at + sizeof(Elf64_Sym) > table.size() || fix.r_offset > into.size() ||
+                            width > into.size() - fix.r_offset)
+                            continue;
+                        Elf64_Sym symbol;
+                        std::memcpy(&symbol, table.data() + at, sizeof symbol);
+                        const std::uint64_t value = symbol.st_value + static_cast<std::uint64_t>(fix.r_addend);
+                        std::memcpy(&into[fix.r_offset], &value, width); // little-endian
+                    }
+                }
+            return !dwarf.info.empty();
+        }
+
+        // Reads forward through one section; `bad` after anything past the end.
+        struct DwarfCursor
+        {
+            const std::string& data;
+            std::size_t at, end;
+            bool bad;
+
+            std::uint64_t fixed(std::size_t width)
+            {
+                std::uint64_t value = 0;
+                if (bad || width > 8 || width > end - at)
+                {
+                    bad = true;
+                    return 0;
+                }
+                std::memcpy(&value, data.data() + at, width); // little-endian
+                at += width;
+                return value;
+            }
+            std::uint64_t leb(bool isSigned = false)
+            {
+                std::uint64_t value = 0;
+                unsigned shift = 0, byte = 0x80;
+                while ((byte & 0x80) && !bad)
+                {
+                    byte = static_cast<unsigned>(fixed(1));
+                    if (shift < 64) value |= static_cast<std::uint64_t>(byte & 0x7f) << shift;
+                    shift += 7;
+                }
+                if (isSigned && shift < 64 && (byte & 0x40)) value |= ~std::uint64_t(0) << shift;
+                return value;
+            }
+            std::string skip(std::uint64_t length)
+            {
+                if (bad || length > end - at)
+                {
+                    bad = true;
+                    return "";
+                }
+                at += length;
+                return data.substr(at - length, length);
+            }
+        };
+
+        inline std::string dwarfString(const std::string& section, std::uint64_t offset)
+        {
+            return offset < section.size() ? std::string(section.c_str() + offset) : std::string();
+        }
+
+        inline const char* dwarfTag(std::uint64_t tag)
+        {
+            switch (tag)
+            {
+            case 0x01:
+                return "array_type";
+            case 0x02:
+                return "class_type";
+            case 0x04:
+                return "enumeration_type";
+            case 0x0d:
+                return "member";
+            case 0x0f:
+                return "pointer_type";
+            case 0x10:
+                return "reference_type";
+            case 0x13:
+                return "structure_type";
+            case 0x15:
+                return "subroutine_type";
+            case 0x16:
+                return "typedef";
+            case 0x17:
+                return "union_type";
+            case 0x1c:
+                return "inheritance";
+            case 0x1f:
+                return "ptr_to_member_type";
+            case 0x26:
+                return "const_type";
+            case 0x2e:
+                return "subprogram";
+            case 0x35:
+                return "volatile_type";
+            case 0x39:
+                return "namespace";
+            case 0x42:
+                return "rvalue_reference_type";
+            default:
+                return "other";
+            }
+        }
+
+        struct Abbreviation
+        {
+            std::uint64_t tag;
+            bool children;
+            std::vector<std::array<std::uint64_t, 3>> attributes; // name, form, implicit value
+        };
+
+        struct DwarfUnit // where one compilation unit lies
+        {
+            std::size_t begin, body, end, abbreviations;
+            unsigned version, address;
+        };
+
+        // One unit's types, added to `layouts`, and its source file. False if it cannot be read.
+        inline bool readUnit(const Dwarf& dwarf, const DwarfUnit& unit, Layouts& layouts, Unit& source)
+        {
+            std::map<std::uint64_t, Abbreviation> table;
+            DwarfCursor abbrev{dwarf.abbrev, std::min(unit.abbreviations, dwarf.abbrev.size()), dwarf.abbrev.size(),
+                               false};
+            for (std::uint64_t code; (code = abbrev.leb()) != 0 && !abbrev.bad;)
+            {
+                Abbreviation& one = table[code];
+                one.tag = abbrev.leb();
+                one.children = abbrev.fixed(1) != 0;
+                while (!abbrev.bad)
+                {
+                    const std::uint64_t name = abbrev.leb(), form = abbrev.leb();
+                    const std::uint64_t value = form == 0x21 ? abbrev.leb(true) : 0; // implicit_const
+                    if (!name && !form) break;
+                    one.attributes.push_back({{name, form, value}});
                 }
             }
-            close(ends[0]);
-            return found;
+
+            std::vector<Die> dies;
+            DwarfCursor cursor{dwarf.info, unit.body, unit.end, false};
+            std::uint64_t stringsBase = 8; // past the header, when the unit does not say
+            int depth = 0;
+            while (cursor.at < cursor.end && !cursor.bad)
+            {
+                const std::size_t offset = cursor.at;
+                const std::uint64_t code = cursor.leb();
+                if (!code) // the end of a list of children
+                {
+                    if (--depth <= 0) break;
+                    continue;
+                }
+                const auto found = table.find(code);
+                if (found == table.end() || depth > 1000) return false;
+                const bool root = depth == 0;
+                Die die = {depth, offset, 0, dwarfTag(found->second.tag), "", "", "", "", "", "", false};
+                // Strings by index wait until the whole entry, and so their table's place, is read.
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> indexed;
+                const auto text = [&](std::uint64_t name, const std::string& value) {
+                    if (name == 0x03) die.name = value;
+                    if (root && name == 0x03) source.source = value;
+                    if (root && name == 0x1b) source.flags.insert(0, value + "\n"); // the directory, for now
+                    if (root && name == 0x25) source.flags += value;
+                };
+                for (const auto& attribute : found->second.attributes)
+                {
+                    const std::uint64_t name = attribute[0];
+                    std::uint64_t form = attribute[1], value = 0;
+                    if (form == 0x16) form = cursor.leb(); // indirect
+                    std::string bytes;
+                    switch (form)
+                    {
+                    case 0x01:
+                        value = cursor.fixed(unit.address);
+                        break;
+                    case 0x0b:
+                    case 0x11:
+                    case 0x0c:
+                    case 0x25:
+                    case 0x29:
+                        value = cursor.fixed(1);
+                        break;
+                    case 0x05:
+                    case 0x12:
+                    case 0x26:
+                    case 0x2a:
+                        value = cursor.fixed(2);
+                        break;
+                    case 0x27:
+                    case 0x2b:
+                        value = cursor.fixed(3);
+                        break;
+                    case 0x06:
+                    case 0x13:
+                    case 0x17:
+                    case 0x28:
+                    case 0x2c:
+                    case 0x1c:
+                        value = cursor.fixed(4);
+                        break;
+                    case 0x07:
+                    case 0x14:
+                    case 0x20:
+                    case 0x24:
+                        value = cursor.fixed(8);
+                        break;
+                    case 0x1e:
+                        bytes = cursor.skip(16);
+                        break;
+                    case 0x0d:
+                        value = cursor.leb(true);
+                        break;
+                    case 0x0f:
+                    case 0x15:
+                    case 0x1a:
+                    case 0x1b:
+                    case 0x22:
+                    case 0x23:
+                        value = cursor.leb();
+                        break;
+                    case 0x10:
+                        value = cursor.fixed(unit.version == 2 ? unit.address : 4);
+                        break; // ref_addr
+                    case 0x08: // string
+                        bytes = dwarfString(dwarf.info, cursor.at);
+                        cursor.skip(bytes.size() + 1);
+                        break;
+                    case 0x0e:
+                        bytes = dwarfString(dwarf.strings, cursor.fixed(4));
+                        break;
+                    case 0x1f:
+                        bytes = dwarfString(dwarf.lineStrings, cursor.fixed(4));
+                        break;
+                    case 0x0a:
+                        bytes = cursor.skip(cursor.fixed(1));
+                        break;
+                    case 0x03:
+                        bytes = cursor.skip(cursor.fixed(2));
+                        break;
+                    case 0x04:
+                        bytes = cursor.skip(cursor.fixed(4));
+                        break;
+                    case 0x09:
+                    case 0x18:
+                        bytes = cursor.skip(cursor.leb());
+                        break;
+                    case 0x19:
+                        value = 1;
+                        break; // flag_present
+                    case 0x21:
+                        value = attribute[2];
+                        break;
+                    default:
+                        return false;
+                    }
+                    const bool strx = form == 0x1a || (form >= 0x25 && form <= 0x28);
+                    if (strx) indexed.emplace_back(name, value);
+                    if (strx || name == 0x72)
+                    {
+                        if (name == 0x72) stringsBase = value;
+                        continue;
+                    }
+                    const bool isText = form == 0x08 || form == 0x0e || form == 0x1f;
+                    if (isText)
+                    {
+                        text(name, bytes);
+                        continue;
+                    }
+                    const std::string shown = bytes.empty() ? std::to_string(value) : bytes;
+                    if (name == 0x0b) die.size = shown;
+                    if (name == 0x38) die.location = shown;
+                    if (name == 0x4d) die.slot = shown;
+                    if (name == 0x0c || name == 0x0d || name == 0x6b) die.bits += "," + shown;
+                    if (name == 0x2f || name == 0x37) die.count = shown;
+                    if (name == 0x3c) die.declaration = value != 0;
+                    if (name == 0x49 && form >= 0x10 && form <= 0x15) // a reference
+                        die.type = static_cast<std::size_t>(form == 0x10 ? value : unit.begin + value);
+                }
+                for (const auto& string : indexed)
+                {
+                    std::uint64_t at = 0;
+                    const std::uint64_t slot = stringsBase + string.second * 4;
+                    if (slot + 4 <= dwarf.stringOffsets.size()) std::memcpy(&at, dwarf.stringOffsets.data() + slot, 4);
+                    text(string.first, dwarfString(dwarf.strings, at));
+                }
+                dies.push_back(std::move(die));
+                if (found->second.children) ++depth;
+                if (depth == 0) break;
+            }
+            if (cursor.bad) return false;
+            addLayouts(dies, layouts);
+            const std::size_t line = source.flags.find('\n');
+            if (line != std::string::npos)
+            {
+                if (!source.source.empty() && source.source[0] != '/')
+                    source.source = source.flags.substr(0, line) + "/" + source.source;
+                source.flags.erase(0, line + 1);
+            }
+            return true;
+        }
+
+        // The types of a program or object file, from its debug information. False when there is
+        // none; `broken` when part of it could not be read, and then it cannot be trusted.
+        inline bool readLayouts(const std::string& binary, Layouts& layouts, std::vector<Unit>* units = nullptr,
+                                bool* broken = nullptr, unsigned jobs = 1)
+        {
+            Dwarf dwarf;
+            bool bad = false;
+            if (!readDwarf(binary, dwarf, bad))
+            {
+                if (bad && broken) *broken = true;
+                return false;
+            }
+            std::vector<DwarfUnit> found;
+            DwarfCursor cursor{dwarf.info, 0, dwarf.info.size(), false};
+            while (cursor.at < cursor.end && !cursor.bad)
+            {
+                DwarfUnit unit = {cursor.at, 0, 0, 0, 0, 0};
+                const std::uint64_t length = cursor.fixed(4);
+                if (length >= 0xfffffff0 || length > cursor.end - cursor.at) // 64-bit DWARF, or cut short
+                {
+                    cursor.bad = true;
+                    break;
+                }
+                unit.end = cursor.at + length;
+                unit.version = static_cast<unsigned>(cursor.fixed(2));
+                std::uint64_t kind = 1;
+                if (unit.version >= 5)
+                {
+                    kind = cursor.fixed(1);
+                    unit.address = static_cast<unsigned>(cursor.fixed(1));
+                    unit.abbreviations = cursor.fixed(4);
+                }
+                else
+                {
+                    unit.abbreviations = cursor.fixed(4);
+                    unit.address = static_cast<unsigned>(cursor.fixed(1));
+                }
+                if (unit.version < 2 || unit.version > 5 || unit.address > 8) cursor.bad = true;
+                unit.body = cursor.at;
+                if (kind == 1 || kind == 3) found.push_back(unit); // whole or partial units
+                cursor.at = unit.end;
+            }
+
+            std::vector<Unit> sources(found.size());
+            std::atomic<std::size_t> next(0);
+            std::atomic<bool> failed(cursor.bad);
+            std::mutex merging;
+            const auto work = [&]() {
+                Layouts own;
+                for (std::size_t i; (i = next++) < found.size();)
+                    if (!readUnit(dwarf, found[i], own, sources[i])) failed = true;
+                const std::lock_guard<std::mutex> lock(merging);
+                for (const auto& type : own)
+                    layouts[type.first].insert(type.second.begin(), type.second.end());
+            };
+            std::vector<std::thread> threads;
+            for (std::size_t i = 1; i < std::min<std::size_t>(jobs, found.size()); ++i)
+                threads.emplace_back(work);
+            work();
+            for (std::thread& thread : threads)
+                thread.join();
+            if (failed && broken) *broken = true;
+            if (units)
+                for (const Unit& source : sources)
+                    if (!source.source.empty()) units->push_back(source);
+            return !found.empty() && !failed;
         }
 
         struct TypesRead // of one object file
@@ -2206,7 +2512,8 @@ namespace hrcpp
                          for (const auto& binary : binaries)
                          {
                              std::vector<detail::Unit>& units = types->units[binary.first];
-                             detail::readLayouts(binary.second, types->layouts[binary.first], &units, &types->broken);
+                             detail::readLayouts(binary.second, types->layouts[binary.first], &units, &types->broken,
+                                                 std::thread::hardware_concurrency());
                              for (const detail::Unit& unit : units)
                                  types->sources[binary.first].insert(unit.source);
                              count += types->layouts[binary.first].size();
