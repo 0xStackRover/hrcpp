@@ -74,8 +74,8 @@ if [ "$(uname -m)" = x86_64 ]; then
     cd "$dir/examples/make"
     run "$dir/prefix/bin/hrcpp"
     wait_for "^frame 2 score 20" out.log
-    sed -i 's/frame \* 10/frame * 1000/' game.cpp
-    wait_for "score [0-9]*000$" out.log
+    sed -i 's/frame \* 10/frame * 1000 + 7/' game.cpp
+    wait_for "score [0-9]*007$" out.log
     wait_for "patched" out.log
     stop
     echo "ok make"

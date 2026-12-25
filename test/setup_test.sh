@@ -237,13 +237,22 @@ echo "ok shared library"
 project starts
 cat > game.cpp <<'END'
 #include <string>
+#include <vector>
+static const int defaults[] = {1, 2, 3};
+std::vector<int> table(defaults, defaults + 3);
+static double same(double value)
+{
+    return value;
+}
+double scale = same(1.5);
 int speed = 5;
 inline int extra = 1;
 std::string word = "alpha";
 const char* title()
 {
     static std::string text;
-    text = word + std::to_string(extra) + std::to_string(speed);
+    text = word + std::to_string(extra) + std::to_string(speed) + " " + std::to_string(table.back()) + " " +
+           std::to_string(static_cast<int>(scale * 10));
     return text.c_str();
 }
 END
@@ -272,8 +281,13 @@ sed -i 's/extra = 1/extra = 4/' game.cpp
 wait_for "title alpha49"
 sed -i 's/word = "alpha"/word = "omega"/' game.cpp
 wait_for "title omega49"
+# a constant table and a number, both with zero bytes in them
+sed -i 's/{1, 2, 3}/{1, 2, 9}/' game.cpp
+wait_for "title omega49 9 15"
+sed -i 's/same(1.5)/same(2.5)/' game.cpp
+wait_for "title omega49 9 25"
 sed -i 's/title %s/now %s/' main.cpp
-wait_for "now omega49"
+wait_for "now omega49 9 25"
 wait_for "restarting: main changed"
 stop
 echo "ok starting values and main"

@@ -7,7 +7,7 @@
   saves with `hrcpp_save`.
 - Patches shared libraries and `dlopen` plugins, not only the program.
 - Restarts for edits a patch would not show: type layouts, `main`, a global's
-  starting value or constructor.
+  starting value or constructor, including constant tables it is built from.
 - Fixed: processes multiplying on Ubuntu 20.04, a crash with Clang 14 on Ubuntu
   22.04, libraries loaded by a relative path never being patched.
 - Types of large programs are read without a temporary file.

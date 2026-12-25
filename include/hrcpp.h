@@ -652,7 +652,6 @@ namespace hrcpp
             bool strong;   // global and not weak: meant to be defined once
         };
 
-        // Defined functions and global data of a library this process just linked.
         // False for a file cut short, such as one a linker is still writing.
         inline bool sectionsFit(const std::vector<Elf64_Shdr>& sections, const Elf64_Ehdr& header, std::size_t size)
         {
@@ -665,6 +664,7 @@ namespace hrcpp
             return true;
         }
 
+        // Defined functions and global data of a library this process just linked.
         inline std::vector<Symbol> readSymbols(const std::string& path, std::set<std::string>* sources = nullptr,
                                                std::set<std::string>* undefined = nullptr)
         {
@@ -1252,7 +1252,16 @@ namespace hrcpp
                     const char* const data = file.data() + in.sh_offset + at;
                     if (in.sh_entsize && !(in.sh_flags & SHF_STRINGS))
                         return std::string(data, std::min<std::size_t>(in.sh_entsize, in.sh_size - at));
-                    return std::string(data, strnlen(data, in.sh_size - at));
+                    // A named constant, such as a table: all of it, and which part is meant.
+                    for (const Elf64_Sym& named : symbols)
+                        if (named.st_shndx == symbol.st_shndx && ELF64_ST_TYPE(named.st_info) == STT_OBJECT &&
+                            at >= named.st_value && at - named.st_value < named.st_size &&
+                            named.st_size <= in.sh_size - named.st_value)
+                            return std::to_string(at - named.st_value) + ":" +
+                                   std::string(file.data() + in.sh_offset + named.st_value, named.st_size);
+                    // Unnamed: a string, or a number, which may well start with zero bytes.
+                    const std::size_t text = strnlen(data, in.sh_size - at);
+                    return std::string(data, std::max(text, std::min<std::size_t>(8, in.sh_size - at)));
                 };
 
                 for (const Elf64_Sym& symbol : symbols)
@@ -1400,7 +1409,8 @@ namespace hrcpp
 
         struct ProgramTypes // what the running program was built from
         {
-            std::map<int, Layouts> layouts; // of each binary, and of what was patched into it
+            std::map<int, Layouts> layouts; // of each binary
+            std::map<int, Layouts> patched; // added by patches; never touched by the reading thread
             std::map<int, std::vector<Unit>> units;
             bool broken;                                  // part of it could not be read
             std::map<int, std::set<std::string>> sources; // of each binary, from its debug information
@@ -2125,6 +2135,7 @@ namespace hrcpp
         for (auto& name : m_Strong)
             name.second.erase(id);
         m_Closed.insert(id);
+        if (m_Types) m_Types->patched.erase(id);
     }
 
     // Notices the plugins the program has opened or closed since the last look.
@@ -2239,8 +2250,10 @@ namespace hrcpp
                 std::vector<detail::Unit> units;
                 for (const auto& binary : binaries)
                 {
-                    for (const auto& type : program->layouts[binary.first])
-                        layouts[type.first].insert(type.second.begin(), type.second.end());
+                    for (const detail::Layouts* known :
+                         {&program->layouts[binary.first], &program->patched[binary.first]})
+                        for (const auto& type : *known)
+                            layouts[type.first].insert(type.second.begin(), type.second.end());
                     const std::vector<detail::Unit>& more = program->units[binary.first];
                     units.insert(units.end(), more.begin(), more.end());
                 }
@@ -2482,16 +2495,14 @@ namespace hrcpp
         }
         if (!m_ObjectDirectories.empty()) refreshModules(); // one may have closed while the build ran
         if (result.patch ? !applyPatch(result.library, result.targets) : !swapModule(result)) return false;
-        if (m_Types) // a later change to a type this patch added must be noticed too
+        if (m_Types) // a later change to what this patch brought must be noticed too
         {
-            m_Reading->wait();
             for (int id : result.targets)
                 for (const auto& type : result.types)
-                    m_Types->layouts[id][type.first].insert(type.second.begin(), type.second.end());
-        }
-        if (m_Types)
+                    m_Types->patched[id][type.first].insert(type.second.begin(), type.second.end());
             for (const auto& object : result.starts)
                 m_Types->starts[object.first] = object.second;
+        }
         for (auto& object : m_Cache.objects)
             object.second.loaded = true;
         if (!m_ObjectDirectories.empty())
