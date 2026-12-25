@@ -121,6 +121,118 @@ wait_for "^restored [0-9]\{4,\}"
 stop
 echo "ok external build"
 
+# Typed input reaches the program, and a restart returns to the folder it started in.
+project input
+cat > main.cpp <<'END'
+#include "world.h"
+#include <cstdio>
+#include <string>
+#include <iostream>
+#include <unistd.h>
+
+int main(int, char** argv)
+{
+    World world = {0, 1};
+    char here[4096];
+    std::printf("in %s %s\n", getcwd(here, sizeof here), argv[0]);
+    if (chdir("/") != 0) return 1;
+    for (std::string line; std::getline(std::cin, line); std::fflush(stdout))
+        std::printf("got %s %d\n", line.c_str(), advance(world));
+}
+END
+printf 'app: main.o world.o\n\t$(CXX) main.o world.o -o app\n%%.o: %%.cpp world.h\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile
+mkfifo keys
+setsid "$hrcpp" > out.log 2>&1 < keys &
+group=$!
+exec 3> keys
+wait_for "attached"
+echo hello >&3
+wait_for "got hello 1"
+sed -i 's/    int step;/    int step;\n    double speed;/' world.h
+wait_for "restarting: the layout of World changed"
+i=0
+until [ "$(grep -c '^in ' out.log)" = 2 ]; do
+    echo again >&3
+    i=$((i + 1))
+    [ $i -lt 100 ] || { echo "FAILED: nothing after restart"; exit 1; }
+    sleep 0.2
+done
+[ "$(grep '^in ' out.log | sort -u | wc -l)" = 1 ] || { echo "FAILED: other folder"; grep '^in ' out.log; exit 1; }
+exec 3>&-
+stop
+echo "ok input"
+
+# The module the library compiles itself: a layout change swaps the whole module.
+project module
+mkdir game
+cat > game/game.cpp <<'END'
+struct Item
+{
+    int a;
+};
+HR_EXPORT int value()
+{
+    static Item item = {1};
+    return item.a;
+}
+END
+cat > host.cpp <<'END'
+#define HRCPP_IMPLEMENTATION
+#include "hrcpp.h"
+#include <cstdio>
+
+int main()
+{
+    hrcpp::HotReloader reloader;
+    reloader.setPatching(true);
+    reloader.addSourceDirectory("game");
+    if (!reloader.build()) return 1;
+    for (;;)
+    {
+        reloader.update();
+        auto value = reloader.function<int()>("value");
+        std::printf("value %d\n", value());
+        std::fflush(stdout);
+        usleep(100000);
+    }
+}
+END
+c++ -std=c++11 -I"$include" host.cpp -o host -pthread -ldl
+setsid ./host > out.log 2>&1 < /dev/null &
+group=$!
+wait_for "value 1"
+printf 'struct Item\n{\n    double pad[8];\n    int a;\n};\nHR_EXPORT int value()\n{\n    static Item item = {{0}, 7};\n    return item.a;\n}\n' > game/game.cpp
+wait_for "value 7"
+stop
+echo "ok module layout"
+
+# An engine as a shared library, found by a relative path: patched, not restarted.
+project shared
+echo 'int tick(int);' > engine.h
+printf '#include "engine.h"\nint tick(int v) { return v + 1; }\n' > engine.cpp
+cat > main.cpp <<'END'
+#include "engine.h"
+#include <cstdio>
+#include <unistd.h>
+int main()
+{
+    for (;;)
+    {
+        std::printf("tick %d\n", tick(1));
+        std::fflush(stdout);
+        usleep(100000);
+    }
+}
+END
+printf 'app: main.o libengine.so\n\t$(CXX) main.o -L. -lengine -Wl,-rpath,. -o app\nlibengine.so: engine.o\n\t$(CXX) -shared engine.o -o libengine.so\n%%.o: %%.cpp engine.h\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile
+start
+wait_for "tick 2"
+sed -i 's/v + 1/v + 41/' engine.cpp
+wait_for "tick 42"
+grep -q restarting out.log && { echo "FAILED: restarted"; cat out.log; exit 1; }
+stop
+echo "ok shared library"
+
 # Objects built without the flags: say so instead of doing nothing.
 project stale
 printf 'app: main.o world.o\n\t$(CXX) main.o world.o -o app\n%%.o: %%.cpp world.h\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile

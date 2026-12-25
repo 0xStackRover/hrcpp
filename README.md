@@ -256,7 +256,9 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
 
 ## To do
 
-- [ ] Try patching on a large engine and measure the delay
+- [ ] Try patching on a real large engine (a generated 500-file project works)
+- [ ] Read the types of a very large program faster
+- [ ] Patch plugins opened with `dlopen`
 - [ ] Thread sanitizer run for patching
 - [ ] Attach to a program that is already running
 - [ ] Patching for compiled languages other than C and C++

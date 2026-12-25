@@ -180,9 +180,13 @@ static void roomForJump()
 static void ownObjects()
 {
     const std::vector<detail::Unit> program = {{"/p/main.cpp", "-O1"}, {"/p/a.cpp", "-O1"}};
-    const std::vector<std::pair<std::string, detail::Unit>> rebuilt = {
-        {"test/a.o", {"/p/a.cpp", "-O0"}}, {"app/a.o", {"/p/a.cpp", "-O1"}}, {"new.o", {"/p/new.cpp", "-O1"}}};
-    CHECK((detail::ownObjects(rebuilt, program) == std::vector<std::string>{"app/a.o", "new.o"}));
+    const std::vector<std::pair<std::string, detail::Unit>> rebuilt = {{"test/a.o", {"/p/a.cpp", "-O0"}},
+                                                                       {"app/a.o", {"/p/a.cpp", "-O1"}},
+                                                                       {"new.o", {"/p/new.cpp", "-O1"}},
+                                                                       {"a_test.o", {"/p/a_test.cpp", "-O1"}}};
+    // new.cpp is in the rebuilt program, a_test.cpp is not
+    CHECK((detail::ownObjects(rebuilt, program, {"main.cpp", "a.cpp", "new.cpp"}) ==
+           std::vector<std::string>{"app/a.o", "new.o"}));
 }
 
 int main()

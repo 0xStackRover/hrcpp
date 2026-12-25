@@ -46,7 +46,7 @@ your program and keeps watching. CMake gets its own `.hrcpp-build` directory;
 Make rebuilds your objects once with the extra flags, so run `make -B` before you
 ship. If the build makes several programs, name one with `run = ...`.
 
-**Every edit is accepted.** hrcpp picks what to do:
+**What an edit does.** hrcpp picks one:
 
 | You change | hrcpp |
 |---|---|
@@ -54,6 +54,21 @@ ship. If the build makes several programs, name one with `run = ...`.
 | The members or layout of a type | restarts it |
 | A build file, flags, a linked library | builds everything and restarts it |
 | Anything else it cannot patch in | restarts it, and says why |
+
+**Limits.**
+
+- A function that is already running, such as your main loop, keeps its old body until it is
+  called again. Statics inside patched functions start over.
+- A restart loses state unless you save it (below).
+- Plugins your program opens later with `dlopen` are not patched.
+- A CMake project is built with `-O2` added, not as your usual build type.
+- C and C++ on x86-64 only.
+
+**Large programs.** Measured on 4 cores with a generated project of 500 files (75 MB
+program): 19 s once to read its types in the background, 4 s from saving one file to
+patched, and for a header every file includes, the full rebuild plus 8 s. Types are read
+in one thread for the program, so that first number grows with its size. It has not been
+tried on a real engine.
 
 **Keeping state across a restart.** Define this in your program. It is called
 before a restart, and the new run finds the file in `HRCPP_STATE`:

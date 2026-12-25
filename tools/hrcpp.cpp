@@ -2,6 +2,12 @@
 #define HRCPP_IMPLEMENTATION
 #include "hrcpp.h"
 
+#include <atomic>
+
+#ifndef HRCPP_HELPER_DIR // relative to the command; CMake sets it for lib64 and the like
+    #define HRCPP_HELPER_DIR "../lib/hrcpp"
+#endif
+
 #include <signal.h>
 #include <sys/file.h>
 
@@ -83,8 +89,28 @@ namespace
 
     // ---- Processes ----------------------------------------------------------------------------
 
+    // The program runs in a process group of its own, which may not read the terminal. So hrcpp
+    // reads it and passes what is typed on through a pipe.
+    std::atomic<int> g_Input(-1); // write end of the current program's input
+
+    void forwardInput()
+    {
+        char data[4096];
+        for (;;)
+        {
+            const ssize_t got = read(0, data, sizeof data);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            const int to = g_Input;
+            if (to >= 0 && write(to, data, static_cast<std::size_t>(got)) < 0 && errno != EPIPE && errno != EAGAIN)
+                break;
+        }
+        const int to = g_Input.exchange(-2); // no more input, now or for a later program
+        if (to >= 0) close(to);
+    }
+
     // Its own process group, so stopping it also stops whatever it started.
-    pid_t start(const std::vector<std::string>& words)
+    pid_t start(const std::vector<std::string>& words, bool withInput = false)
     {
         std::vector<std::string> copy = words;
         std::vector<char*> argv;
@@ -94,15 +120,33 @@ namespace
 
         posix_spawn_file_actions_t actions;
         posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY,
-                                         0); // a background group cannot read the tty
+        int input[2] = {-1, -1};
+        if (withInput && g_Input != -2 && pipe2(input, O_CLOEXEC) == 0)
+        {
+            fcntl(input[1], F_SETFL, O_NONBLOCK); // a program that does not read must not block hrcpp
+            posix_spawn_file_actions_adddup2(&actions, input[0], 0);
+        }
+        else
+            posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
         posix_spawnattr_t attributes;
         posix_spawnattr_init(&attributes);
-        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+        sigset_t defaults; // hrcpp ignores these; the program must not
+        sigemptyset(&defaults);
+        sigaddset(&defaults, SIGPIPE);
+        sigaddset(&defaults, SIGTTIN);
+        posix_spawnattr_setsigdefault(&attributes, &defaults);
+        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
         pid_t child = 0;
         const int error = posix_spawnp(&child, argv[0], &actions, &attributes, argv.data(), environ);
         posix_spawnattr_destroy(&attributes);
         posix_spawn_file_actions_destroy(&actions);
+        if (input[0] >= 0)
+        {
+            close(input[0]);
+            const int old = g_Input.exchange(error == 0 ? input[1] : -1);
+            if (old >= 0) close(old);
+            if (error != 0) close(input[1]);
+        }
         if (error == 0) return child;
         note("error: cannot run " + words[0]);
         return 0;
@@ -352,7 +396,7 @@ namespace
         if (length <= 0) return "";
         std::string directory(path, static_cast<std::size_t>(length));
         directory.erase(directory.rfind('/'));
-        for (const char* place : {"/libhrcpp_agent.so", "/../lib/hrcpp/libhrcpp_agent.so"})
+        for (const char* place : {"/libhrcpp_agent.so", "/" HRCPP_HELPER_DIR "/libhrcpp_agent.so"})
             if (access((directory + place).c_str(), R_OK) == 0) return directory + place;
         return "";
     }
@@ -360,16 +404,16 @@ namespace
     // Tells the helper that a build finished, and whether the program has to start over.
     void touchTrigger(bool restart)
     {
-        static int builds = 0;
-        // A new size each time, so the helper sees it.
-        std::ofstream(g_Trigger) << (restart ? "restart" : "patch")
-                                 << std::string(static_cast<std::size_t>(++builds), '.');
+        static int builds = 0, restarts = 0;
+        restarts += restart;
+        // How many restarts so far, so that a later patch cannot hide one. A new size each time.
+        std::ofstream(g_Trigger) << restarts << std::string(static_cast<std::size_t>(++builds), '.');
     }
 
     // Loads the helper into the program only: not into the build command or the command itself.
     pid_t startProgram(const Options& options)
     {
-        if (options.objects.empty()) return start(options.program);
+        if (options.objects.empty()) return start(options.program, true);
         std::string objects;
         for (const std::string& directory : options.objects)
             objects += directory + "\n";
@@ -381,7 +425,7 @@ namespace
         if (!g_Trigger.empty()) setenv("HRCPP_TRIGGER", g_Trigger.c_str(), 1);
         char directory[4096]; // the helper speaks up about a program from here that it cannot patch
         if (getcwd(directory, sizeof directory)) setenv("HRCPP_PROJECT", directory, 1);
-        const pid_t child = start(options.program);
+        const pid_t child = start(options.program, true);
         unsetenv("HRCPP_PROJECT");
         if (preload)
             setenv("LD_PRELOAD", before.c_str(), 1);
@@ -577,6 +621,9 @@ int main(int argc, char** argv)
     signal(SIGTERM, stop);
     signal(SIGHUP, stop);
     if (background) daemonize();
+    signal(SIGPIPE, SIG_IGN); // the program may stop reading
+    signal(SIGTTIN, SIG_IGN); // "hrcpp &": reading fails instead of stopping hrcpp
+    std::thread(forwardInput).detach();
     watch(options, fresh);
     if (!g_Trigger.empty()) unlink(g_Trigger.c_str());
 }

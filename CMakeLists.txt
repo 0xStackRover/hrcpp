@@ -39,6 +39,8 @@ if(HRCPP_BUILD_TOOL)
     set_target_properties(hrcpp_agent PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     target_link_options(hrcpp_agent PRIVATE -Wl,-Bsymbolic)
     add_dependencies(hrcpp_cli hrcpp_agent)
+    file(RELATIVE_PATH HELPER_DIR ${CMAKE_INSTALL_FULL_BINDIR} ${CMAKE_INSTALL_FULL_LIBDIR}/hrcpp)
+    target_compile_definitions(hrcpp_cli PRIVATE HRCPP_HELPER_DIR="${HELPER_DIR}")
     install(TARGETS hrcpp_agent LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/hrcpp)
 endif()
 
