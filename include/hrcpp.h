@@ -1493,6 +1493,7 @@ namespace hrcpp
                                           : name == ".debug_line_str"    ? &dwarf.lineStrings
                                           : name == ".debug_str_offsets" ? &dwarf.stringOffsets
                                                                          : nullptr;
+                if (name == ".zdebug_info") broken = true; // compressed the older way
                 if (!into) continue;
                 // shortcut: one section of each name, as without -fdebug-types-section.
                 if ((sections[i].sh_flags & SHF_COMPRESSED) || !into->empty() || !contents(sections[i], *into))
