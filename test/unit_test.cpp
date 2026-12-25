@@ -189,8 +189,19 @@ static void ownObjects()
            std::vector<std::string>{"app/a.o", "new.o"}));
 }
 
+static void garbledDump()
+{
+    std::istringstream dump(" <0><b>: Abbrev Number: 1 (DW_TAG_compile_unit)\n"
+                            " <-19><c>: Abbrev Number: 2 (DW_TAG_structure_type)\n");
+    detail::Layouts layouts;
+    bool broken = false;
+    CHECK(!detail::parseLayouts(dump, layouts, nullptr, &broken));
+    CHECK(broken);
+}
+
 int main()
 {
+    garbledDump();
     paths();
     compilerText();
     files();

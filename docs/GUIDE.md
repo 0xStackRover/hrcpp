@@ -82,7 +82,7 @@ if (const char* path = std::getenv("HRCPP_STATE")) { /* read it, then remove it 
 It may be called from another thread, so guard data your program is changing.
 
 **Another build tool.** Compile with
-`-g -fPIC -fpatchable-function-entry=16 -fno-inline -fsemantic-interposition`
+`-g -gdwarf-4 -fPIC -fpatchable-function-entry=16 -fno-inline -fsemantic-interposition`
 (Clang older than 11 has no last flag), link with `-rdynamic`, keep symbols, no
 link-time optimisation, and write `.hrcpp`:
 

@@ -105,7 +105,7 @@ echo "ok make"
 
 # The same edits when your build tool runs by itself and hrcpp only watches.
 project external
-flags='-g -fPIC -fpatchable-function-entry=16 -fno-inline'
+flags='-g -gdwarf-4 -fPIC -fpatchable-function-entry=16 -fno-inline'
 printf 'app: main.o world.o\n\t$(CXX) -rdynamic main.o world.o -o app\n%%.o: %%.cpp world.h\n\t$(CXX) '"$flags"' -c $< -o $@\n' > Makefile
 make -s
 setsid "$hrcpp" -o . -- ./app > out.log 2>&1 < /dev/null &
@@ -252,7 +252,7 @@ echo "ok stale objects"
 project library
 sed -i 's/    for (;;)/    hrcpp::HotReloader reloader;\n    reloader.loadConfig();\n    for (;;)/; s/        usleep(50000);/        reloader.update();\n        usleep(50000);/' main.cpp
 sed -i '1i #define HRCPP_IMPLEMENTATION\n#include "hrcpp.h"' main.cpp
-printf 'app: main.o world.o\n\t$(CXX) -rdynamic main.o world.o -o app -pthread -ldl\n%%.o: %%.cpp world.h\n\t$(CXX) -std=c++11 -g -fPIC -fpatchable-function-entry=16 -fno-inline -I"$(HRCPP)" -c $< -o $@\n' > Makefile
+printf 'app: main.o world.o\n\t$(CXX) -rdynamic main.o world.o -o app -pthread -ldl\n%%.o: %%.cpp world.h\n\t$(CXX) -std=c++11 -g -gdwarf-4 -fPIC -fpatchable-function-entry=16 -fno-inline -I"$(HRCPP)" -c $< -o $@\n' > Makefile
 printf 'watch = .\nbuild = make HRCPP=%s\nobjects = .\n' "$include" > .hrcpp
 make -s HRCPP="$include"
 setsid ./app > out.log 2>&1 < /dev/null &

@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -1060,7 +1061,10 @@ namespace hrcpp
         }
 
         // Reads the output of "readelf --debug-dump=info". False when there is no debug information.
-        inline bool parseLayouts(std::istream& dump, Layouts& layouts, std::vector<Unit>* units = nullptr)
+        // An old readelf loses its place in newer DWARF and prints nonsense, seen as a negative
+        // depth: then nothing it says can be trusted, and `broken` is set.
+        inline bool parseLayouts(std::istream& dump, Layouts& layouts, std::vector<Unit>* units = nullptr,
+                                 bool* broken = nullptr)
         {
             std::vector<Die> dies;
             bool any = false;
@@ -1090,6 +1094,11 @@ namespace hrcpp
                                "",
                                "",
                                false};
+                    if (die.depth < 0 || die.depth > 1000)
+                    {
+                        if (broken) *broken = true;
+                        return false;
+                    }
                     if (die.depth == 0)
                     {
                         endUnit();
@@ -1155,7 +1164,8 @@ namespace hrcpp
 
         // shortcut: asks readelf (part of binutils, next to every compiler) and reads its text as
         // it comes; parse DWARF here if attaching to a very large program takes too long.
-        inline bool readLayouts(const std::string& binary, Layouts& layouts, std::vector<Unit>* units = nullptr)
+        inline bool readLayouts(const std::string& binary, Layouts& layouts, std::vector<Unit>* units = nullptr,
+                                bool* broken = nullptr)
         {
             int ends[2];
             if (pipe2(ends, O_CLOEXEC) != 0) return false; // no other child may hold the write end
@@ -1177,7 +1187,8 @@ namespace hrcpp
             {
                 PipeBuffer buffer(ends[0]);
                 std::istream dump(&buffer);
-                found = parseLayouts(dump, layouts, units);
+                found = parseLayouts(dump, layouts, units, broken);
+                dump.ignore(std::numeric_limits<std::streamsize>::max()); // or readelf blocks on a full pipe
                 while (waitpid(child, nullptr, 0) < 0 && errno == EINTR)
                 {
                 }
@@ -1228,6 +1239,7 @@ namespace hrcpp
         {
             Layouts layouts;
             std::vector<Unit> units;
+            bool broken; // part of it could not be read
         };
 
         // Of the rebuilt objects, those that belong in this program. A build may also rebuild tests
@@ -1543,7 +1555,8 @@ namespace hrcpp
         if (m_Patching)
         {
             flags << "-fpatchable-function-entry=16\n-fno-inline\n";
-            // Clang before 11 has no such flag, and keeps calls interposable anyway.
+            flags << "-gdwarf-4\n"; // an old readelf cannot read Clang's newer default
+                                    // Clang before 11 has no such flag, and keeps calls interposable anyway.
 #if !defined(__clang__) || __clang_major__ >= 11
             flags << "-fsemantic-interposition\n";
 #endif
@@ -1837,7 +1850,7 @@ namespace hrcpp
             std::async(std::launch::async, [binaries, types]() {
                 const auto start = std::chrono::steady_clock::now();
                 for (const std::string& binary : binaries)
-                    detail::readLayouts(binary, types->layouts, &types->units);
+                    detail::readLayouts(binary, types->layouts, &types->units, &types->broken);
                 const auto took =
                     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
                 detail::note("read " + std::to_string(types->layouts.size()) + " types of the program in " +
@@ -1906,9 +1919,9 @@ namespace hrcpp
                 std::map<std::string, detail::Layouts> typesOf;
                 for (std::size_t i = 0; i < paths.size(); ++i)
                 {
-                    if (!read[i].ok || read[i].units.empty())
+                    if (program->broken || !read[i].ok || read[i].units.empty())
                     {
-                        result.restart = paths[i] + " has no debug information (compile with -g)";
+                        result.restart = "cannot read the types: compile with -g (with Clang, -gdwarf-4 too)";
                         return result;
                     }
                     rebuilt.emplace_back(paths[i], read[i].units.front());

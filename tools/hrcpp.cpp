@@ -237,7 +237,7 @@ namespace
     // What patching needs from the compiler, checked against the compiler that will be used.
     std::string patchFlags(const std::string& compiler)
     {
-        std::string flags = "-g -fPIC -fpatchable-function-entry=16 -fno-inline";
+        std::string flags = "-g -gdwarf-4 -fPIC -fpatchable-function-entry=16 -fno-inline";
         const std::string probe = compiler + " -Werror -fsemantic-interposition -x c++ -E /dev/null";
         if (hrcpp::detail::execute({"/bin/sh", "-c", probe}, "/dev/null")) flags += " -fsemantic-interposition";
         return flags;
