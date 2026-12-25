@@ -1,6 +1,6 @@
 # Optional: include/hrcpp.h works on its own.
 cmake_minimum_required(VERSION 3.16)
-project(hrcpp VERSION 0.6.0 LANGUAGES CXX)
+project(hrcpp VERSION 0.7.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "hrcpp supports Linux only")
@@ -63,6 +63,9 @@ if(HRCPP_BUILD_TESTS)
                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/program_test.sh $<TARGET_FILE:hrcpp_cli>)
             add_test(NAME setup_test
                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/setup_test.sh $<TARGET_FILE:hrcpp_cli>)
+            add_test(NAME edits_test
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/edits_test.sh $<TARGET_FILE:hrcpp_cli>)
+            set_tests_properties(edits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
         endif()
         add_test(NAME cli_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/cli_test.sh $<TARGET_FILE:hrcpp_cli>)
     endif()

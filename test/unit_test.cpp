@@ -134,31 +134,55 @@ static void logColors()
     CHECK(std::string(detail::colorOf("program exited")).empty());
 }
 
+// Compiled by the real compiler, in each version of debug information it can write.
 static void layouts()
 {
-    const std::string cu = " <0><b>: Abbrev Number: 1 (DW_TAG_compile_unit)\n"
-                           " <1><20>: Abbrev Number: 2 (DW_TAG_base_type)\n"
-                           "    <21>   DW_AT_name        : (indirect string, offset: 0x5): int\n"
-                           " <1><2d>: Abbrev Number: 3 (DW_TAG_structure_type)\n"
-                           "    <2e>   DW_AT_name        : World\n"
-                           "    <32>   DW_AT_byte_size   : 4\n"
-                           " <2><3a>: Abbrev Number: 4 (DW_TAG_member)\n"
-                           "    <3b>   DW_AT_name        : ticks\n"
-                           "    <3f>   DW_AT_type        : <0x20>\n"
-                           "    <43>   DW_AT_data_member_location: 0\n";
-    const auto read = [](const std::string& text) {
-        std::istringstream stream(text);
+    const test::Directory dir("hrcpp unit dir");
+    const std::string first = "#include <string>\n"
+                              "namespace game { struct World { int ticks; std::string name; virtual void a() {} }; }\n"
+                              "typedef struct { int x; int y[3]; } Point;\n"
+                              "game::World world; Point point;\n";
+    std::string renamed = first, grown = first, retyped = first;
+    retyped.replace(retyped.find("int ticks"), 3, "float"); // the same size: only the type differs
+    renamed.replace(renamed.find("ticks"), 5, "frame");
+    grown.replace(grown.find("y[3]"), 4, "y[4]");
+    const auto read = [&](const std::string& text, const std::string& flags, detail::Unit* unit) {
+        dir.write("a.cpp", text);
+        CHECK(detail::execute(
+            {"/bin/sh", "-c",
+             "cd " + detail::quote(dir.path()) + " && ${CXX:-c++} -std=c++11 -g " + flags + " -c a.cpp -o a.o"},
+            dir.path("log")));
         detail::Layouts types;
-        CHECK(detail::parseLayouts(stream, types));
+        std::vector<detail::Unit> units;
+        bool broken = false;
+        CHECK(detail::readLayouts(dir.path("a.o"), types, &units, &broken));
+        CHECK(!broken && units.size() == 1);
+        if (unit) *unit = units[0];
         return types;
     };
-    std::string renamed = cu;
-    renamed.replace(renamed.find(": ticks"), 7, ": frame");
-    CHECK(detail::changedLayout(read(cu), read(cu)).empty());
-    CHECK(detail::changedLayout(read(cu), read(renamed)) == "World");
-    std::istringstream nothing("no debug information");
+    for (const std::string flags : {"-gdwarf-4", "-gdwarf-5"})
+    {
+        detail::Unit unit;
+        const detail::Layouts before = read(first, flags, &unit);
+        CHECK(before.count("game::World") && before.count("Point"));
+        CHECK(unit.source.find("/a.cpp") != std::string::npos);
+        CHECK(!unit.flags.empty()); // GCC writes its flags there, Clang its name and version
+        CHECK(detail::changedLayout(before, read(first, flags, nullptr)).empty());
+        CHECK(detail::changedLayout(before, read(renamed, flags, nullptr)) == "game::World");
+        CHECK(detail::changedLayout(before, read(grown, flags, nullptr)) == "Point");
+        CHECK(detail::changedLayout(before, read(retyped, flags, nullptr)) == "game::World");
+    }
+    // Compressed, so unreadable here: it must not pass as "no types changed".
+    CHECK(detail::execute(
+        {"/bin/sh", "-c", "cd " + detail::quote(dir.path()) + " && ${CXX:-c++} -std=c++11 -g -gz -c a.cpp -o a.o"},
+        dir.path("log")));
     detail::Layouts types;
-    CHECK(!detail::parseLayouts(nothing, types));
+    bool broken = false;
+    CHECK(!detail::readLayouts(dir.path("a.o"), types, nullptr, &broken));
+    CHECK(broken);
+    broken = false;
+    CHECK(!detail::readLayouts(dir.path("a.cpp"), types, nullptr, &broken)); // not a program
+    CHECK(!broken);
 }
 
 #ifdef __x86_64__
@@ -189,19 +213,8 @@ static void ownObjects()
            std::vector<std::string>{"app/a.o", "new.o"}));
 }
 
-static void garbledDump()
-{
-    std::istringstream dump(" <0><b>: Abbrev Number: 1 (DW_TAG_compile_unit)\n"
-                            " <-19><c>: Abbrev Number: 2 (DW_TAG_structure_type)\n");
-    detail::Layouts layouts;
-    bool broken = false;
-    CHECK(!detail::parseLayouts(dump, layouts, nullptr, &broken));
-    CHECK(broken);
-}
-
 int main()
 {
-    garbledDump();
     paths();
     compilerText();
     files();

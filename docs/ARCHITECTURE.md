@@ -48,7 +48,8 @@ The code is in this order:
 |---|---|
 | `detail`: files | `list`, `removeTree`, `stampOf`, `hasExtension`, `isBuildTree` |
 | `detail`: processes | `execute`, `invoke`, `parseDependencies` |
-| `detail`: patching (x86-64) | `readSymbols`, `planRedirect`, `pauseThreads`, `commit`, `restore` |
+| `detail`: patching (x86-64) | `readSymbols`, `planRedirect`, `pauseThreads`, `commit`, `restore`, `stillRunning` |
+| `detail`: what changed | `readLayouts` (DWARF), `readStarts` (object files) |
 | `detail`: shared by both entry points | `readConfig`, `note` |
 | Settings | `add…`, `set…`, `onReload` |
 | Watching | `scan`, `startScan`, `update`, `build` |
@@ -91,6 +92,10 @@ Libraries the program opens or closes later are noticed from the loader's
 counters (`refreshModules`). A patch redirects functions only in the binaries its
 source was built into. Before linking, `startProgramPatch` compares type layouts,
 and `main` and the globals' starting values (`readStarts`); a difference means a
-restart, since a patch would corrupt memory or change nothing.
+restart, since a patch would corrupt memory or change nothing. Five seconds after
+a patch, `stillRunning` has each thread unwind its stack, and restarts if one is
+still in the old copy of a changed function.
+
+`hrcpp attach` does with gdb what `LD_PRELOAD` does at a start.
 
 Reasons for these choices are in [the decision records](adr/README.md).

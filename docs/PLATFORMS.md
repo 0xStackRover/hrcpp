@@ -32,3 +32,14 @@ macOS needs different code, not only a different compiler:
 The `hrcpp` command and the module swap are a small port. Function patching is a
 large one. Native Windows needs `LoadLibrary`, different file locking and
 process control: a separate port.
+
+## Large programs
+
+Tried on Godot's editor (2026-12-25, GCC 13, 4 cores, built with SCons): 429,000
+replaceable functions in 2,848 object files. Attaching took 5 s and reading
+74,000 types 23 s, in the background. An edit to `scene_tree.cpp` was in the
+running editor 40 s after the save, nearly all of it SCons; the patch itself took
+2.4 s. Godot appends `-fPIE`, so it needs the compiler wrapper in the
+[guide](GUIDE.md).
+
+Other compiled languages: C is patched like C++. Rust is loaded as a module.

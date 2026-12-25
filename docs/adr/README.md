@@ -16,3 +16,7 @@ number; do not rewrite an accepted one, supersede it.
 - [0011. Accept every edit: patch when safe, otherwise restart](0011-patch-or-restart.md)
 - [0012. Patch plugins, one set of binaries per source](0012-plugins.md)
 - [0013. Restart for edits a patch would not show](0013-restart-for-silent-edits.md)
+- [0014. Read the debug information ourselves](0014-read-dwarf-ourselves.md)
+- [0015. Attach through gdb](0015-attach-through-gdb.md)
+- [0016. Restart when a thread stays in changed code](0016-restart-for-stuck-threads.md)
+- [0017. Keep the module mode](0017-keep-module-mode.md)

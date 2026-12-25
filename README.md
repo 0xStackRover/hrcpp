@@ -74,6 +74,12 @@ build trees are not watched; skip others with `-x NAME`. What you type reaches
 the program through a pipe, so it is not a terminal. `.hrcpp` runs commands, so read it before running `hrcpp` in a
 project you do not trust.
 
+### A program that is already running
+
+```bash
+hrcpp attach <pid>    # needs gdb; see the guide
+```
+
 ### As a daemon
 
 ```bash
@@ -142,7 +148,7 @@ while (running) reloader.update();
 - With GCC, compile that library with `-fno-gnu-unique`, or it may not unload.
 - Other languages work if they produce a shared library with C functions; watch
   their files with `addWatchExtension(".rs")`. Tried with Rust (`cdylib`) and Go
-  (`c-shared`). Go cannot unload, so each reload adds memory and its old
+  (`c-shared`; see [the Rust example](examples/rust)). Go cannot unload, so each reload adds memory and its old
   goroutines keep running.
 
 ## The library, compiling for you
@@ -256,12 +262,9 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
 
 ## To do
 
-- [ ] Try patching on a real large engine (a generated 500-file project works)
-- [ ] Read the types of a very large program faster
-- [ ] Notice an edit to a loop in another thread that never returns
-- [ ] Patch a program built with ThreadSanitizer
-- [ ] Attach to a program that is already running
-- [ ] Patching for compiled languages other than C and C++
+- [ ] Try it on more real engines (Godot's editor patches; see [PLATFORMS](docs/PLATFORMS.md))
+- [ ] Follow a global's constructor into the files it calls
+- [ ] Patching for Rust and other compiled languages (today: module swap, or restart)
 - [ ] macOS and Windows
 
 ## License

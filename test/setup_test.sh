@@ -8,11 +8,12 @@ include=$(cd "$(dirname "$0")/../include" && pwd)
 dir=$(mktemp -d)
 export TMPDIR="$dir"
 group=
-trap 'test -z "$group" || kill -TERM "-$group" 2>/dev/null || true; rm -rf "$dir"' EXIT
+app=
+trap 'test -z "$app" || kill "$app" 2>/dev/null; test -z "$group" || kill -TERM "-$group" 2>/dev/null || true; rm -rf "$dir"' EXIT
 
-wait_for() { # $1: pattern
+wait_for() { # $1: pattern, $2: file
     i=0
-    until grep -q "$1" out.log 2>/dev/null; do
+    until grep -q "$1" "${2:-out.log}" 2>/dev/null; do
         i=$((i + 1))
         [ $i -lt 900 ] || { echo "FAILED: no '$1'"; grep -v ^tick out.log | tail -30; tail -3 out.log; exit 1; }
         sleep 0.1
@@ -238,6 +239,9 @@ project starts
 cat > game.cpp <<'END'
 #include <string>
 #include <vector>
+#include "built.h"
+Near near_one;
+Far far_one; // its constructor is in another file
 static const int defaults[] = {1, 2, 3};
 std::vector<int> table(defaults, defaults + 3);
 static double same(double value)
@@ -252,10 +256,24 @@ const char* title()
 {
     static std::string text;
     text = word + std::to_string(extra) + std::to_string(speed) + " " + std::to_string(table.back()) + " " +
-           std::to_string(static_cast<int>(scale * 10));
+           std::to_string(static_cast<int>(scale * 10)) + " " +
+           std::to_string(near_one.value) + std::to_string(far_one.value);
     return text.c_str();
 }
 END
+cat > built.h <<'END'
+struct Near
+{
+    int value;
+    Near() : value(1) {}
+};
+struct Far
+{
+    int value;
+    Far();
+};
+END
+printf '#include "built.h"\nFar::Far() : value(2) {}\n' > far.cpp
 cat > main.cpp <<'END'
 #include <cstdio>
 #include <unistd.h>
@@ -271,7 +289,7 @@ int main()
     }
 }
 END
-printf 'app: main.o game.o\n\t$(CXX) main.o game.o -o app\n%%.o: %%.cpp\n\t$(CXX) -std=c++17 $(CXXFLAGS) -c $< -o $@\n' > Makefile
+printf 'app: main.o game.o far.o\n\t$(CXX) main.o game.o far.o -o app\n%%.o: %%.cpp built.h\n\t$(CXX) -std=c++17 $(CXXFLAGS) -c $< -o $@\n' > Makefile
 start
 wait_for "title alpha15"
 sed -i 's/speed = 5/speed = 9/' game.cpp
@@ -286,8 +304,13 @@ sed -i 's/{1, 2, 3}/{1, 2, 9}/' game.cpp
 wait_for "title omega49 9 15"
 sed -i 's/same(1.5)/same(2.5)/' game.cpp
 wait_for "title omega49 9 25"
+# constructors of globals, in the same file and in another
+sed -i 's/value(1)/value(3)/' built.h
+wait_for "title omega49 9 25 32"
+sed -i 's/value(2)/value(4)/' far.cpp
+wait_for "title omega49 9 25 34"
 sed -i 's/title %s/now %s/' main.cpp
-wait_for "now omega49 9 25"
+wait_for "now omega49 9 25 34"
 wait_for "restarting: main changed"
 stop
 echo "ok starting values and main"
@@ -412,6 +435,96 @@ wait_for "plugins 2 1"
 stop
 unset CXXFLAGS
 echo "ok namesakes"
+
+# A thread that never leaves a function would keep its old code for good.
+project stuck
+cat > game.cpp <<'END'
+#include <cstdio>
+#include <unistd.h>
+int other() { return 1; }
+void forever()
+{
+    for (;;)
+    {
+        std::printf("work %d %d\n", 1, other());
+        std::fflush(stdout);
+        usleep(100000);
+    }
+}
+END
+printf '#include <thread>\n#include <unistd.h>\nvoid forever();\nint main() { std::thread worker(forever); for (;;) usleep(100000); }\n' > main.cpp
+printf 'app: main.o game.o\n\t$(CXX) main.o game.o -o app -pthread\n%%.o: %%.cpp\n\t$(CXX) -std=c++11 $(CXXFLAGS) -c $< -o $@\n' > Makefile
+start
+wait_for "work 1 1"
+sed -i 's/other() { return 1; }/other() { return 2; }/' game.cpp
+wait_for "work 1 2"
+sleep 8 # the loop's own code did not change: it stays
+grep -q restarting out.log && { echo "FAILED: restarted for an unchanged loop"; cat out.log; exit 1; }
+sed -i 's/%d\\n", 1/%d\\n", 3/' game.cpp
+wait_for "restarting: a thread is still running the old forever()"
+wait_for "work 3 2"
+stop
+echo "ok never-ending loop"
+
+# A program that someone else started.
+if command -v gdb > /dev/null; then
+    project attached
+    printf 'int step() { return 1; }\n' > game.cpp
+    printf '#include <cstdio>\n#include <unistd.h>\nint step();\nint main() { for (;;) { std::printf("step %%d\\n", step()); std::fflush(stdout); usleep(100000); } }\n' > main.cpp
+    printf 'app: main.o game.o\n\t$(CXX) main.o game.o -o app\n%%.o: %%.cpp\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile
+    printf 'watch = .\nbuild = make CXXFLAGS="%s"\nobjects = .\n' "$flags" > .hrcpp
+    make -s CXXFLAGS="$flags"
+    ./app > app.log 2>&1 < /dev/null &
+    app=$!
+    setsid "$hrcpp" attach $app > out.log 2>&1 < /dev/null &
+    group=$!
+    wait_for "attached to the program\|cannot attach"
+    if grep -q "cannot attach" out.log; then
+        echo "skipped attach: not allowed here"
+    else
+        sed -i 's/return 1/return 2/' game.cpp
+        wait_for "patched" app.log
+        wait_for "step 2" app.log
+        sed -i 's/step %d/next %d/; s/int step();/int step(); int extra = 7;/' main.cpp
+        wait_for "restarting: main changed" app.log
+        wait_for "next 2" app.log
+        kill -0 $app || { echo "FAILED: the program is gone"; exit 1; }
+    fi
+    stop
+    kill $app
+    app=
+    echo "ok attach"
+fi
+
+# C, not only C++: the same one command.
+project plain_c
+printf 'int step(void) { return 1; }\n' > game.c
+printf '#include <stdio.h>\n#include <unistd.h>\nint step(void);\nint main(void) { int n = 0; for (;;) { printf("frame %%d step %%d\\n", ++n, step()); fflush(stdout); usleep(100000); } }\n' > main.c
+printf 'app: main.o game.o\n\t$(CC) main.o game.o -o app\nclean:\n\trm -f app *.o\n' > Makefile
+setsid "$hrcpp" > out.log 2>&1 < /dev/null &
+group=$!
+wait_for "step 1"
+sed -i 's/return 1/return 2/' game.c
+wait_for "step 2"
+grep -q restarting out.log && { echo "FAILED: restarted"; cat out.log; exit 1; }
+stop
+echo "ok C"
+
+# A build that puts -fPIE last: said at the start, and a change restarts.
+project pie
+printf 'int seen = 0;\nint step() { return 1; }\n' > world.cpp
+printf '#include <cstdio>\n#include <unistd.h>\nextern int seen;\nint step();\nint main() { for (;;) { seen += step(); std::printf("step %%d\\n", step()); std::fflush(stdout); usleep(100000); } }\n' > main.cpp
+printf 'app: main.o world.o\n\t$(CXX) main.o world.o -o app\n%%.o: %%.cpp\n\t$(CXX) $(CXXFLAGS) -fPIE -c $< -o $@\n' > Makefile
+# Only where such objects really cannot be linked so: Clang's usually can.
+make -s CXXFLAGS="$flags"
+if ! ${CXX:-c++} -shared main.o world.o -o probe.so 2> /dev/null; then
+    start
+    wait_for "was built without -fPIC"
+    sed -i 's/return 1/return 2/' world.cpp
+    wait_for "step 2"
+    stop
+    echo "ok position independent executable objects"
+fi
 
 # Objects built without the flags: say so instead of doing nothing.
 project stale

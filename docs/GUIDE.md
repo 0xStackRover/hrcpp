@@ -100,8 +100,13 @@ run = ./build/game
 ```
 
 Leave `build` out if your tool already rebuilds on its own: hrcpp then only
-watches the object files. Layout checks read the debug information with
-`readelf` (binutils); without `-g` hrcpp restarts and does not patch.
+watches the object files. hrcpp reads the debug information (DWARF 2 to 5) to
+check that types kept their layout; without `-g`, or with compressed sections
+(`-gz`), it restarts and does not patch.
+
+If your build adds `-fPIE` after those flags, its object files cannot go into a
+patch: hrcpp says so at the start. Put `-fPIC` last, for example with a compiler
+wrapper: `#!/bin/sh` then `exec g++ "$@" -fPIC`.
 
 **Then edit:**
 
@@ -115,8 +120,18 @@ watches the object files. Layout checks read the debug information with
 
 A terminal shows errors in red, changes in yellow and results in green.
 `NO_COLOR=1` turns colors off. **Ctrl+C detaches**: hrcpp exits and your program
-keeps running. `hrcpp stop` or `kill` stops both. A program that was not started
-by hrcpp, and does not include the library, cannot be attached to.
+keeps running. `hrcpp stop` or `kill` stops both.
+
+**A program that is already running**, built with the flags above:
+
+```sh
+hrcpp attach <pid>      # in the directory of .hrcpp; needs gdb
+```
+
+gdb loads hrcpp into the program, and its lines appear in the program's output.
+Stopping `hrcpp` leaves the program running. It refuses when the build has
+changed files since the program was linked. Linux may forbid attaching
+(`kernel.yama.ptrace_scope`).
 
 To choose the moment of the swap yourself, for example between frames, use the
 library. It reads the same `.hrcpp`:
@@ -130,12 +145,11 @@ while (running) { reloader.update(); /* ... */ }
 **What a patch does not do**
 
 - `static` variables in a changed file start again from their initial value.
-- Threads are paused with a real-time signal (`SIGRTMAX-3`): do not use or block
-  it. A `sleep` or `epoll_wait` in progress may return early.
-- A function that never returns keeps running its old body; hrcpp restarts for
-  `main`, but cannot see such a loop in another thread.
-- A program built with `-fsanitize=thread` cannot be patched: its threads cannot
-  all be paused.
+- Threads are paused with a real-time signal (`SIGRTMAX-3`) and looked through
+  with another (`SIGRTMAX-4`): do not use or block them. A `sleep` or
+  `epoll_wait` in progress may return early.
+- A thread still inside a changed function five seconds after a patch, such as a
+  loop that never returns, would keep the old code: hrcpp restarts.
 
 ## Reload inside a running program
 
@@ -323,7 +337,9 @@ include; with your own build command, write `extern "C"` or include `hrcpp.h`.
 | Old behaviour after a reload | The library was not unloaded: build it with `-fno-gnu-unique` (GCC), and stop the module's threads. |
 | Crash after a reload | A pointer, vtable, `std::function` or string literal from the old module is still in use, or a shared struct changed. Restart. |
 | `the build command did not produce ...` | The second argument of `setBuildCommand` is not the file your build writes. |
-| `restarting: cannot read the types` | Compile with `-g` (with Clang, `-gdwarf-4` too), and have `readelf` on `PATH`. |
+| `restarting: cannot read the types` | Compile with `-g`, without `-gz`. |
+| `restarting: a thread is still running the old ...` | Expected for a loop that never returns. Move what you edit into a function the loop calls. |
+| `... was built without -fPIC` | Your build adds `-fPIE` after `-fPIC`; put `-fPIC` last. |
 | `restarting: main changed` or `... starting value ... changed` | Expected: a patch cannot show these edits. Save your state with `hrcpp_save`. |
 | `restarting: two loaded libraries define ...` | Two plugins share a global name; give each its own. |
 | `no replaceable functions` | The program was built without `-fpatchable-function-entry=16`, or was stripped. |

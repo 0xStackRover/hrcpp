@@ -8,6 +8,7 @@
     #define HRCPP_HELPER_DIR "../lib/hrcpp"
 #endif
 
+#include <climits>
 #include <signal.h>
 #include <sys/file.h>
 
@@ -27,6 +28,7 @@ namespace
                               "BUILD_COMMAND] [-- PROGRAM ARGS...]\n"
                               "       hrcpp           set the project up if needed, then build, run and hot reload it\n"
                               "       hrcpp init      only write the .hrcpp file\n"
+                              "       hrcpp attach PID  hot reload a program that is already running (needs gdb)\n"
                               "       hrcpp stop\n"
                               "  -d       run as a daemon: output goes to .hrcpp.log, one per directory\n"
                               "  stop     stop the daemon started in this directory\n"
@@ -51,6 +53,7 @@ namespace
         std::vector<std::string> directories, excluded, program, objects;
         std::string extensions = " .c .cmake .rs .go .zig .d .odin .nim .swift ";
         std::string command;
+        pid_t attach = 0; // an already running program to patch, instead of one to start
     };
 
     // ---- Watching -----------------------------------------------------------------------------
@@ -436,6 +439,97 @@ namespace
         return child;
     }
 
+    // ---- Attaching to a running program -------------------------------------------------------
+
+    std::string asCString(const std::string& text) // for gdb to hand to the program
+    {
+        std::string quoted = "\"";
+        for (const char c : text)
+            if (c == '\n')
+                quoted += "\\n";
+            else
+                quoted += c == '"' || c == '\\' ? std::string("\\") + c : std::string(1, c);
+        return quoted + "\"";
+    }
+
+    bool isLoaded(pid_t program, const std::string& library)
+    {
+        const std::string maps = hrcpp::detail::readFile("/proc/" + std::to_string(program) + "/maps");
+        return maps.find(library.substr(library.rfind('/'))) != std::string::npos;
+    }
+
+    // The files a patch is made from must be the ones the program was built from.
+    bool builtSince(pid_t program, const Options& options)
+    {
+        char path[4096] = {};
+        const std::string exe = "/proc/" + std::to_string(program) + "/exe";
+        hrcpp::detail::Stamp linked;
+        if (readlink(exe.c_str(), path, sizeof path - 1) <= 0 || !hrcpp::detail::stampOf(path, linked))
+            return true; // replaced on disk
+        std::vector<std::string> pending = options.objects;
+        while (!pending.empty())
+        {
+            const std::string directory = pending.back();
+            pending.pop_back();
+            for (const hrcpp::detail::Entry& entry : hrcpp::detail::list(directory))
+                if (entry.directory)
+                    pending.push_back(entry.path);
+                else if (hrcpp::detail::hasExtension(entry.path, ".o") && entry.stamp.modified > linked.modified)
+                    return true;
+        }
+        return false;
+    }
+
+    // Has gdb make the program load the helper, set up as if hrcpp had started it.
+    bool attachTo(pid_t program, const Options& options)
+    {
+        const std::string helper = findHelper(), process = std::to_string(program);
+        if (isLoaded(program, helper))
+        {
+            note("error: the program (pid " + process + ") already has the helper: it is being patched");
+            return false;
+        }
+        std::string objects, preload = helper;
+        for (const std::string& directory : options.objects)
+        {
+            char full[PATH_MAX];
+            objects += (realpath(directory.c_str(), full) ? full : directory) + "\n";
+        }
+        const std::string environment = hrcpp::detail::readFile("/proc/" + process + "/environ");
+        for (std::size_t i = 0; i < environment.size(); i += std::strlen(&environment[i]) + 1)
+            if (environment.compare(i, 11, "LD_PRELOAD=") == 0 && environment[i + 11])
+                preload = std::string(&environment[i + 11]) + ":" + helper;
+
+        std::vector<std::string> words = {"gdb", "-p", process, "-batch", "-nx", "-ex", "set unwindonsignal on"};
+        const auto call = [&](const std::string& expression) {
+            words.push_back("-ex");
+            words.push_back("call " + expression);
+        };
+        // A restart after this finds the helper the same way.
+        call("(int)setenv(\"LD_PRELOAD\", " + asCString(preload) + ", 1)");
+        call("(int)setenv(\"HRCPP_OBJECTS\", " + asCString(objects) + ", 1)");
+        if (!g_Trigger.empty()) call("(int)setenv(\"HRCPP_TRIGGER\", " + asCString(g_Trigger) + ", 1)");
+        // shortcut: waits for good if the thread gdb borrows holds the allocator's lock; Ctrl+C then.
+        std::vector<std::string> load = words;
+        load.push_back("-ex");
+        load.push_back("call ((void*(*)(const char*, int))dlopen)(" + asCString(helper) + ", 2)");
+        std::vector<std::string> older = words; // before glibc 2.34 a program may not have dlopen
+        older.push_back("-ex");
+        older.push_back("call ((void*(*)(const char*, int))__libc_dlopen_mode)(" + asCString(helper) + ", 0x80000002)");
+        for (const std::vector<std::string>& attempt : {load, older})
+        {
+            const pid_t gdb = start(attempt);
+            if (!gdb) return false;
+            while (waitpid(gdb, nullptr, 0) < 0 && errno == EINTR)
+            {
+            }
+            if (isLoaded(program, helper)) return true;
+        }
+        note("error: cannot attach to pid " + process +
+             " (see gdb above); it may need: sudo sysctl kernel.yama.ptrace_scope=0");
+        return false;
+    }
+
     // ---- The command ----------------------------------------------------------------------
 
     // Returns -1 to go on, otherwise the exit status.
@@ -444,7 +538,17 @@ namespace
         for (int i = 1; i < argc; ++i)
         {
             const std::string argument = argv[i];
-            if (argument == "--")
+            if (argument == "attach" && i == 1 && i + 1 < argc)
+            {
+                options.attach = static_cast<pid_t>(std::atoi(argv[++i]));
+                if (options.attach <= 1 || kill(options.attach, 0) != 0)
+                {
+                    std::fprintf(stderr, "[hrcpp] no program with pid %s\n", argv[i]);
+                    return 2;
+                }
+                continue;
+            }
+            else if (argument == "--")
             {
                 options.program.assign(argv + i + 1, argv + argc);
                 break;
@@ -476,6 +580,7 @@ namespace
     void watch(Options options, bool fresh)
     {
         pid_t running = 0;
+        bool attached = false;
         Snapshot built = snapshot(options);
         bool changed = true;
         bool buildChanged = false; // flags or libraries may differ: build all of it and start over
@@ -492,7 +597,7 @@ namespace
                 if (succeeded)
                 {
                     fresh = false;
-                    if (options.program.empty() && !options.objects.empty())
+                    if (options.program.empty() && !options.objects.empty() && !options.attach)
                     {
                         const std::vector<std::string> programs = findPrograms(options.objects.front());
                         if (programs.size() == 1)
@@ -516,7 +621,20 @@ namespace
                         note("restarting the program");
                         terminate(running);
                     }
-                    if (running)
+                    if (options.attach && !attached)
+                    {
+                        if (builtSince(options.attach, options))
+                            note("error: the build changed files since the program started: restart it, "
+                                 "then attach");
+                        else if (attachTo(options.attach, options))
+                        {
+                            running = options.attach;
+                            note("attached to the program (pid " + std::to_string(running) + ")");
+                        }
+                        attached = true; // one try
+                        if (!running) stopping = 1;
+                    }
+                    else if (running)
                     {
                         if (!g_Trigger.empty()) touchTrigger(buildChanged);
                     }
@@ -534,7 +652,13 @@ namespace
             }
             const auto wait = hrcpp::detail::scanDelay(scanTook, std::chrono::milliseconds(200));
             napMilliseconds(static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()));
-            if (running && waitpid(running, nullptr, WNOHANG) == running)
+            if (running && options.attach && kill(running, 0) != 0)
+            {
+                running = 0; // not ours to start again
+                note("the program exited");
+                break;
+            }
+            if (running && !options.attach && waitpid(running, nullptr, WNOHANG) == running)
             {
                 kill(-running, SIGKILL); // leftovers in its group
                 running = 0;
@@ -557,7 +681,7 @@ namespace
             changed = true;
         }
         // Ctrl+C lets go of a program that is being patched; it keeps running.
-        if (running && interrupted && !options.objects.empty())
+        if (running && (options.attach || (interrupted && !options.objects.empty())))
             note("detached: the program (pid " + std::to_string(running) + ") keeps running");
         else
             terminate(running);
@@ -585,7 +709,16 @@ int main(int argc, char** argv)
         }
     }
     if (options.command.empty() && options.program.empty()) readConfig(options);
-    if (options.command.empty() && options.program.empty())
+    if (options.attach)
+    {
+        options.program.clear();
+        if (options.objects.empty())
+        {
+            std::fprintf(stderr, "[hrcpp] attach needs object files: run it where .hrcpp has objects = DIR\n");
+            return 2;
+        }
+    }
+    if (options.command.empty() && options.program.empty() && !options.attach)
     {
         std::fputs(USAGE, stderr);
         return 2;
