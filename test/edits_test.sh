@@ -5,7 +5,7 @@ hr=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 command -v make > /dev/null && [ "$(uname -m)" = x86_64 ] || exit 77
 dir=$(mktemp -d)
 group=
-trap '[ -z "$group" ] || kill -TERM -- "-$group" 2>/dev/null; rm -rf "$dir"' EXIT
+trap '[ -z "$group" ] || kill -TERM "-$group" 2>/dev/null; sleep 1; rm -rf "$dir"' EXIT
 cd "$dir" || exit 1
 
 cat > lib.h <<'END'
