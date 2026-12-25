@@ -1218,7 +1218,7 @@ namespace hrcpp
                     if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx >= sections.size())
                         return names + symbol.st_name;
                     const Elf64_Shdr& in = sections[symbol.st_shndx];
-                    const std::string section = sectionNames + in.sh_name;
+                    std::string section = sectionNames + in.sh_name;
                     if (section.compare(0, 7, ".rodata") != 0)
                         return ELF64_ST_TYPE(symbol.st_info) == STT_SECTION ? section : names + symbol.st_name;
                     const int type = ELF64_R_TYPE(fix.r_info);
@@ -1673,8 +1673,9 @@ namespace hrcpp
             // A copy under a new name: the loader would hand back the old library for the same file.
             std::ifstream from(output, std::ios::binary);
             if (!from || !(std::ofstream(library, std::ios::binary) << from.rdbuf()))
-                return {false, library, "the build command did not produce " + output, 0, false, false, Snapshot(), "",
-                        {},    {}};
+                return {
+                    false, library, "the build command did not produce " + output, 0, false, false, Snapshot(), "", {},
+                    {},    {}};
             return {true, library, "", 0, false, false, Snapshot(), "", {}, {}, {}};
         });
     }
@@ -2198,15 +2199,6 @@ namespace hrcpp
                 }
                 const std::vector<std::string> own = detail::ownObjects(rebuilt, program->units, linked);
                 for (const std::string& object : own)
-                {
-                    detail::Starts& now = result.starts[object] = detail::readStarts(object);
-                    const std::string name = detail::changedStart(program->starts[object], now);
-                    if (name.empty()) continue;
-                    result.restart = name == "main" ? "main changed, and it is already running"
-                                                    : "the starting value of " + name + " changed";
-                    return result;
-                }
-                for (const std::string& object : own)
                     for (const auto& built : rebuilt)
                     {
                         if (built.first != object) continue;
@@ -2233,6 +2225,15 @@ namespace hrcpp
                     for (const auto& added : typesOf[object])
                         result.types[added.first].insert(added.second.begin(), added.second.end());
                     patch.objects[object] = changed.objects[object];
+                }
+                for (const std::string& object : own)
+                {
+                    detail::Starts& now = result.starts[object] = detail::readStarts(object);
+                    const std::string name = detail::changedStart(program->starts[object], now);
+                    if (name.empty()) continue;
+                    result.restart = name == "main" ? "main changed, and it is already running"
+                                                    : "the starting value of " + name + " changed";
+                    return result;
                 }
                 result.library = job.directory + "/" + job.name + ".so";
                 if (!link(job, patch, result.library, result.log))
