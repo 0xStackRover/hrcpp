@@ -1264,48 +1264,127 @@ namespace hrcpp
                     return std::string(data, std::max(text, std::min<std::size_t>(8, in.sh_size - at)));
                 };
 
-                for (const Elf64_Sym& symbol : symbols)
-                {
-                    if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx >= sections.size()) continue;
-                    const std::string name = names + symbol.st_name;
+                std::vector<std::vector<const Elf64_Shdr*>> fixesOf(sections.size());
+                for (const Elf64_Shdr& fixes : sections)
+                    if (fixes.sh_type == SHT_RELA && fixes.sh_info < sections.size())
+                        fixesOf[fixes.sh_info].push_back(&fixes);
+                const auto defined = [&](const Elf64_Sym& symbol) {
+                    return symbol.st_shndx != SHN_UNDEF && symbol.st_shndx < sections.size() &&
+                           symbol.st_value <= sections[symbol.st_shndx].sh_size &&
+                           symbol.st_size <= sections[symbol.st_shndx].sh_size - symbol.st_value;
+                };
+                std::map<std::pair<std::size_t, std::size_t>, std::size_t> functionAt; // section, offset
+                for (std::size_t i = 0; i < symbols.size(); ++i)
+                    if (ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC && defined(symbols[i]))
+                        functionAt[{symbols[i].st_shndx, symbols[i].st_value}] = i;
+
+                // One variable or function; `calls` gets the symbols a function calls.
+                const auto read = [&](const Elf64_Sym& symbol, std::vector<std::size_t>* calls) {
                     const Elf64_Shdr& in = sections[symbol.st_shndx];
-                    const int type = ELF64_ST_TYPE(symbol.st_info);
-                    // Vtables, type information and guards are the compiler's own. Globals built by a
-                    // constructor start in the functions the compiler writes for that.
-                    const bool global = type == STT_OBJECT && ELF64_ST_BIND(symbol.st_info) != STB_LOCAL &&
-                                        name.compare(0, 3, "_ZT") != 0 && name.compare(0, 4, "_ZGV") != 0 &&
-                                        name.compare(0, 3, "DW.") != 0;
-                    const bool startup = type == STT_FUNC && isStartup(name);
-                    if (!global && !startup && !(type == STT_FUNC && name == "main")) continue;
-                    if (symbol.st_value > in.sh_size || symbol.st_size > in.sh_size - symbol.st_value) continue;
                     std::string content = std::to_string(symbol.st_size) + ":";
                     if (in.sh_type != SHT_NOBITS)
                         content.append(file, in.sh_offset + symbol.st_value, symbol.st_size);
                     else
                         content.append(symbol.st_size, '\0'); // from zero to a value moves it out of .bss
-                    for (const Elf64_Shdr& fixes : sections)
-                    {
-                        if (fixes.sh_type != SHT_RELA || fixes.sh_info != symbol.st_shndx) continue;
-                        for (std::size_t i = 0; i < fixes.sh_size / sizeof(Elf64_Rela); ++i)
+                    for (const Elf64_Shdr* fixes : fixesOf[symbol.st_shndx])
+                        for (std::size_t i = 0; i < fixes->sh_size / sizeof(Elf64_Rela); ++i)
                         {
                             Elf64_Rela fix;
-                            std::memcpy(&fix, file.data() + fixes.sh_offset + i * sizeof fix, sizeof fix);
+                            std::memcpy(&fix, file.data() + fixes->sh_offset + i * sizeof fix, sizeof fix);
                             if (fix.r_offset < symbol.st_value || fix.r_offset >= symbol.st_value + symbol.st_size)
                                 continue;
                             content += std::to_string(fix.r_offset - symbol.st_value) + "=" + target(fix) + ";";
+
+                            const int type = ELF64_R_TYPE(fix.r_info);
+                            if (!calls || in.sh_type == SHT_NOBITS || fix.r_offset == 0 ||
+                                (type != R_X86_64_PLT32 && type != R_X86_64_PC32) ||
+                                ELF64_R_SYM(fix.r_info) >= symbols.size())
+                                continue;
+                            const unsigned char before = file[in.sh_offset + fix.r_offset - 1];
+                            if (before != 0xE8 && before != 0xE9) continue; // only its address is taken
+                            std::size_t called = ELF64_R_SYM(fix.r_info);
+                            if (ELF64_ST_TYPE(symbols[called].st_info) == STT_SECTION)
+                            {
+                                const auto at = functionAt.find(
+                                    {symbols[called].st_shndx, static_cast<std::size_t>(fix.r_addend + 4)});
+                                if (at == functionAt.end()) continue;
+                                called = at->second;
+                            }
+                            calls->push_back(called);
+                        }
+                    return content;
+                };
+
+                // A function together with what it calls in this file, such as a global's constructor.
+                // shortcut: a constructor's own calls into other files are not followed.
+                std::map<std::size_t, std::pair<std::string, std::vector<std::size_t>>> functions;
+                const auto closure = [&](std::size_t first, std::set<std::string>* outside) {
+                    std::map<std::string, std::string> reached; // by name, so order in the file is no change
+                    std::set<std::size_t> seen = {first};
+                    std::vector<std::size_t> next = {first};
+                    while (!next.empty())
+                    {
+                        const std::size_t at = next.back();
+                        next.pop_back();
+                        auto found = functions.find(at);
+                        if (found == functions.end())
+                        {
+                            found =
+                                functions.emplace(at, std::make_pair(std::string(), std::vector<std::size_t>())).first;
+                            found->second.first = read(symbols[at], &found->second.second);
+                        }
+                        reached[names + symbols[at].st_name] = found->second.first;
+                        for (std::size_t called : found->second.second)
+                        {
+                            if (!defined(symbols[called]))
+                            {
+                                if (outside) outside->insert(names + symbols[called].st_name);
+                            }
+                            else if (ELF64_ST_TYPE(symbols[called].st_info) == STT_FUNC && seen.insert(called).second)
+                                next.push_back(called);
                         }
                     }
-                    starts[name] = std::hash<std::string>()(content);
+                    std::string content;
+                    for (const auto& function : reached)
+                        content += function.second;
+                    return std::hash<std::string>()(content);
+                };
+
+                for (std::size_t i = 0; i < symbols.size(); ++i)
+                {
+                    const Elf64_Sym& symbol = symbols[i];
+                    if (!defined(symbol)) continue;
+                    const std::string name = names + symbol.st_name;
+                    const int type = ELF64_ST_TYPE(symbol.st_info);
+                    const bool shared = ELF64_ST_BIND(symbol.st_info) != STB_LOCAL;
+                    if (type == STT_FUNC)
+                    {
+                        std::set<std::string> outside;
+                        if (isStartup(name))
+                            starts[name] = closure(i, &outside);
+                        else if (name == "main")
+                            starts[name] = std::hash<std::string>()(read(symbol, nullptr));
+                        else if (shared) // counts only if another file's global is built by it
+                            starts["@" + name] = closure(i, nullptr);
+                        for (const std::string& other : outside)
+                            starts["?" + other] = 0;
+                    }
+                    // Vtables, type information and guards are the compiler's own.
+                    else if (type == STT_OBJECT && shared && name.compare(0, 3, "_ZT") != 0 &&
+                             name.compare(0, 4, "_ZGV") != 0 && name.compare(0, 3, "DW.") != 0)
+                        starts[name] = std::hash<std::string>()(read(symbol, nullptr));
                 }
             }
             return starts;
         }
 
         // The first name that would not be taken over, or "".
-        inline std::string changedStart(const Starts& before, const Starts& after)
+        inline std::string changedStart(const Starts& before, const Starts& after,
+                                        const std::set<std::string>& constructs)
         {
             for (const auto& now : after)
             {
+                if (now.first[0] == '@' && !constructs.count(now.first.substr(1))) continue;
                 const auto old = before.find(now.first);
                 if (old != before.end() && old->second != now.second) return now.first;
             }
@@ -2289,14 +2368,19 @@ namespace hrcpp
                         result.types[added.first].insert(added.second.begin(), added.second.end());
                     patch.objects[object] = changed.objects[object];
                 }
+                std::set<std::string> constructs; // what runs for globals in another file
+                for (const auto& object : program->starts)
+                    for (const auto& start : object.second)
+                        if (start.first[0] == '?') constructs.insert(start.first.substr(1));
                 for (const std::string& object : own)
                 {
                     detail::Starts& now = result.starts[object] = detail::readStarts(object);
-                    const std::string name = detail::changedStart(program->starts[object], now);
+                    const std::string name = detail::changedStart(program->starts[object], now, constructs);
                     if (name.empty()) continue;
-                    result.restart = name == "main"            ? "main changed, and it is already running"
-                                     : detail::isStartup(name) ? "how a global is initialised changed"
-                                                               : "the starting value of " + name + " changed";
+                    result.restart = name == "main" ? "main changed, and it is already running"
+                                     : detail::isStartup(name) || name[0] == '@'
+                                         ? "how a global is initialised changed"
+                                         : "the starting value of " + name + " changed";
                     return result;
                 }
                 result.library = job.directory + "/" + job.name + ".so";

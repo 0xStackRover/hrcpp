@@ -238,6 +238,9 @@ project starts
 cat > game.cpp <<'END'
 #include <string>
 #include <vector>
+#include "built.h"
+Near near_one;
+Far far_one; // its constructor is in another file
 static const int defaults[] = {1, 2, 3};
 std::vector<int> table(defaults, defaults + 3);
 static double same(double value)
@@ -252,10 +255,24 @@ const char* title()
 {
     static std::string text;
     text = word + std::to_string(extra) + std::to_string(speed) + " " + std::to_string(table.back()) + " " +
-           std::to_string(static_cast<int>(scale * 10));
+           std::to_string(static_cast<int>(scale * 10)) + " " +
+           std::to_string(near_one.value) + std::to_string(far_one.value);
     return text.c_str();
 }
 END
+cat > built.h <<'END'
+struct Near
+{
+    int value;
+    Near() : value(1) {}
+};
+struct Far
+{
+    int value;
+    Far();
+};
+END
+printf '#include "built.h"\nFar::Far() : value(2) {}\n' > far.cpp
 cat > main.cpp <<'END'
 #include <cstdio>
 #include <unistd.h>
@@ -271,7 +288,7 @@ int main()
     }
 }
 END
-printf 'app: main.o game.o\n\t$(CXX) main.o game.o -o app\n%%.o: %%.cpp\n\t$(CXX) -std=c++17 $(CXXFLAGS) -c $< -o $@\n' > Makefile
+printf 'app: main.o game.o far.o\n\t$(CXX) main.o game.o far.o -o app\n%%.o: %%.cpp built.h\n\t$(CXX) -std=c++17 $(CXXFLAGS) -c $< -o $@\n' > Makefile
 start
 wait_for "title alpha15"
 sed -i 's/speed = 5/speed = 9/' game.cpp
@@ -286,8 +303,13 @@ sed -i 's/{1, 2, 3}/{1, 2, 9}/' game.cpp
 wait_for "title omega49 9 15"
 sed -i 's/same(1.5)/same(2.5)/' game.cpp
 wait_for "title omega49 9 25"
+# constructors of globals, in the same file and in another
+sed -i 's/value(1)/value(3)/' built.h
+wait_for "title omega49 9 25 32"
+sed -i 's/value(2)/value(4)/' far.cpp
+wait_for "title omega49 9 25 34"
 sed -i 's/title %s/now %s/' main.cpp
-wait_for "now omega49 9 25"
+wait_for "now omega49 9 25 34"
 wait_for "restarting: main changed"
 stop
 echo "ok starting values and main"
