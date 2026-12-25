@@ -435,6 +435,36 @@ stop
 unset CXXFLAGS
 echo "ok namesakes"
 
+# A thread that never leaves a function would keep its old code for good.
+project stuck
+cat > game.cpp <<'END'
+#include <cstdio>
+#include <unistd.h>
+int other() { return 1; }
+void forever()
+{
+    for (;;)
+    {
+        std::printf("work %d %d\n", 1, other());
+        std::fflush(stdout);
+        usleep(100000);
+    }
+}
+END
+printf '#include <thread>\n#include <unistd.h>\nvoid forever();\nint main() { std::thread worker(forever); for (;;) usleep(100000); }\n' > main.cpp
+printf 'app: main.o game.o\n\t$(CXX) main.o game.o -o app -pthread\n%%.o: %%.cpp\n\t$(CXX) -std=c++11 $(CXXFLAGS) -c $< -o $@\n' > Makefile
+start
+wait_for "work 1 1"
+sed -i 's/other() { return 1; }/other() { return 2; }/' game.cpp
+wait_for "work 1 2"
+sleep 8 # the loop's own code did not change: it stays
+grep -q restarting out.log && { echo "FAILED: restarted for an unchanged loop"; cat out.log; exit 1; }
+sed -i 's/%d\\n", 1/%d\\n", 3/' game.cpp
+wait_for "restarting: a thread is still running the old forever()"
+wait_for "work 3 2"
+stop
+echo "ok never-ending loop"
+
 # A build that puts -fPIE last: said at the start, and a change restarts.
 project pie
 printf 'int seen = 0;\nint step() { return 1; }\n' > world.cpp

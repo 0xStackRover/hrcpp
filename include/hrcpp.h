@@ -63,6 +63,13 @@ namespace hrcpp
             std::string build, run;
         };
         struct ProgramTypes; // what the running program was built from
+
+        struct Replaced // the old code of a function that a patch changed
+        {
+            std::uintptr_t address;
+            std::size_t size;
+            std::string name;
+        };
     } // namespace detail
 
     // Compiles the watched sources into one shared library and reloads it on change.
@@ -166,6 +173,7 @@ namespace hrcpp
             std::map<std::string, std::set<std::string>> types;
             std::set<int> targets; // patchProgram: the binaries whose functions it replaces
             std::map<std::string, std::map<std::string, std::size_t>> starts; // of the objects it brings
+            std::set<std::string> changed;                                    // functions whose code is not what it was
         };
         struct Object
         {
@@ -242,7 +250,7 @@ namespace hrcpp
         // Loading, on the caller's thread
         bool load(const BuildResult& result);
         bool swapModule(const BuildResult& result);
-        bool applyPatch(const std::string& library, const std::set<int>& targets);
+        bool applyPatch(const std::string& library, const std::set<int>& targets, const std::set<std::string>& changed);
         void refreshModules();
         std::size_t addModules(bool late);
         void forgetModule(int id);
@@ -305,6 +313,8 @@ namespace hrcpp
         int m_RestartsSeen = 0;      // of those the hrcpp command has asked for
         std::string m_RestartReason; // set: restart once the program is rebuilt
         std::chrono::steady_clock::time_point m_RestartSince;
+        std::vector<detail::Replaced> m_Replaced; // old code of changed functions, until looked at
+        std::chrono::steady_clock::time_point m_ReplacedCheck;
         bool m_ExpectRelink = false;
 
         // Watching and building
@@ -335,6 +345,7 @@ namespace hrcpp
 #include <stdexcept>
 #include <thread>
 
+#include <cxxabi.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
@@ -349,6 +360,7 @@ namespace hrcpp
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unwind.h>
 
 extern char** environ;
 
@@ -858,6 +870,14 @@ namespace hrcpp
             return line && (std::strtoull(line + 7, nullptr, 16) & most) == most;
         }
 
+        // libc's own, not a sanitizer's: ThreadSanitizer holds a signal back until the thread next
+        // calls something it watches, which a thread that is waiting or computing may never do.
+        inline void libcSigaction(int signal, const struct sigaction* action)
+        {
+            static const auto install = reinterpret_cast<decltype(&sigaction)>(dlsym(RTLD_NEXT, "sigaction"));
+            (install ? install : &sigaction)(signal, action, nullptr);
+        }
+
         // Signals every other thread and waits until all are parked. Returns how many were signalled,
         // or -1 if one did not stop. Always follow with resumeThreads().
         inline int pauseThreads(int& signalled)
@@ -867,10 +887,7 @@ namespace hrcpp
             struct sigaction action = {};
             action.sa_sigaction = parkThread;
             action.sa_flags = SA_SIGINFO | SA_RESTART;
-            // libc's own, not a sanitizer's: ThreadSanitizer holds a signal back until the thread next
-            // calls something it watches, which a thread that is waiting or computing may never do.
-            static const auto install = reinterpret_cast<decltype(&sigaction)>(dlsym(RTLD_NEXT, "sigaction"));
-            (install ? install : &sigaction)(signal, &action, nullptr);
+            libcSigaction(signal, &action);
             state.parked = 0;
             state.resumed = 0;
             state.hold = true;
@@ -920,6 +937,75 @@ namespace hrcpp
             const timespec moment = {0, 100000};
             for (int waited = 0; state.resumed < state.parked && waited < 10000; ++waited)
                 nanosleep(&moment, nullptr);
+        }
+
+        struct StackSearch
+        {
+            const std::vector<Replaced>* replaced;
+            std::atomic<int> found; // index, or -1
+            std::atomic<bool> answered;
+        };
+
+        inline StackSearch& stackSearch()
+        {
+            static StackSearch search;
+            return search;
+        }
+
+        inline _Unwind_Reason_Code searchFrame(_Unwind_Context* context, void*)
+        {
+            StackSearch& search = stackSearch();
+            const std::uintptr_t at = static_cast<std::uintptr_t>(_Unwind_GetIP(context));
+            for (std::size_t i = 0; i < search.replaced->size(); ++i)
+            {
+                const Replaced& old = (*search.replaced)[i];
+                if (at > old.address + JumpSize && at <= old.address + old.size) search.found = static_cast<int>(i);
+            }
+            return _URC_NO_REASON;
+        }
+
+        inline void searchStack(int)
+        {
+            const int saved = errno;
+            _Unwind_Backtrace(searchFrame, nullptr);
+            stackSearch().answered = true;
+            errno = saved;
+        }
+
+        // The name of a function whose old code another thread is still in, or "". One thread at a
+        // time looks through its own stack while the others run.
+        // shortcut: unwinding in a signal handler can wait on the loader's lock, as a profiler's does.
+        inline std::string stillRunning(const std::vector<Replaced>& replaced)
+        {
+            static std::vector<Replaced> looked; // a late handler may still read it
+            looked = replaced;
+            StackSearch& search = stackSearch();
+            search.replaced = &looked;
+            search.found = -1;
+            const int signal = SIGRTMAX - 4;
+            struct sigaction action = {};
+            action.sa_handler = searchStack;
+            action.sa_flags = SA_RESTART;
+            libcSigaction(signal, &action);
+            const pid_t self = static_cast<pid_t>(syscall(SYS_gettid));
+            const timespec moment = {0, 100000};
+            for (const Entry& task : list("/proc/self/task"))
+            {
+                const pid_t thread = static_cast<pid_t>(std::atoi(task.path.c_str() + task.path.rfind('/') + 1));
+                if (thread == self) continue;
+                search.answered = false;
+                if (syscall(SYS_tgkill, getpid(), thread, signal) != 0) continue;
+                for (int waited = 0; !search.answered && waited < 1000; ++waited) // it may block the signal
+                    nanosleep(&moment, nullptr);
+                if (search.found >= 0) break;
+            }
+            if (search.found < 0) return "";
+            const std::string& name = looked[static_cast<std::size_t>(search.found.load())].name;
+            int status = 0;
+            char* const readable = abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &status);
+            const std::string text = readable ? readable : name;
+            std::free(readable);
+            return text;
         }
 
         // Writes all jumps with every other thread held outside the bytes being replaced.
@@ -1330,6 +1416,7 @@ namespace hrcpp
                     const bool shared = ELF64_ST_BIND(symbol.st_info) != STB_LOCAL;
                     if (type == STT_FUNC)
                     {
+                        starts["=" + name] = std::hash<std::string>()(read(symbol, nullptr));
                         std::set<std::string> outside;
                         if (isStartup(name))
                             starts[name] = closure(i, &outside);
@@ -1355,7 +1442,7 @@ namespace hrcpp
         {
             for (const auto& now : after)
             {
-                if (now.first[0] == '@' && !constructs.count(now.first.substr(1))) continue;
+                if (now.first[0] == '=' || (now.first[0] == '@' && !constructs.count(now.first.substr(1)))) continue;
                 const auto old = before.find(now.first);
                 if (old != before.end() && old->second != now.second) return now.first;
             }
@@ -2140,15 +2227,16 @@ namespace hrcpp
             const bool built = detail::execute({"/bin/sh", "-c", command}, log);
             const std::string messages = detail::readFile(log);
             std::remove(log.c_str());
-            if (!built) return {false, library, messages, 0, false, false, Snapshot(), "", {}, {}, {}};
+            if (!built) return {false, library, messages, 0, false, false, Snapshot(), "", {}, {}, {}, {}};
 
             // A copy under a new name: the loader would hand back the old library for the same file.
             std::ifstream from(output, std::ios::binary);
             if (!from || !(std::ofstream(library, std::ios::binary) << from.rdbuf()))
-                return {
-                    false, library, "the build command did not produce " + output, 0, false, false, Snapshot(), "", {},
-                    {},    {}};
-            return {true, library, "", 0, false, false, Snapshot(), "", {}, {}, {}};
+                return {false,      library, "the build command did not produce " + output,
+                        0,          false,   false,
+                        Snapshot(), "",      {},
+                        {},         {},      {}};
+            return {true, library, "", 0, false, false, Snapshot(), "", {}, {}, {}, {}};
         });
     }
 
@@ -2198,7 +2286,8 @@ namespace hrcpp
     HotReloader::BuildResult HotReloader::compileAndLink(const CompileJob& job, Cache& cache)
     {
         BuildResult result = {
-            false, job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable, Snapshot(), "", {}, {}, {}};
+            false, job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable, Snapshot(), "", {}, {}, {},
+            {}};
         const std::vector<std::pair<std::string, Object*>> stale = findStaleObjects(job, cache);
         if (cache.objects.empty())
         {
@@ -2640,7 +2729,7 @@ namespace hrcpp
         return std::async(
             std::launch::async,
             [job, command, directories, binaries, applied, reading, program, restartAfter]() -> BuildResult {
-                BuildResult result = {false, "", "", 0, true, true, Snapshot(), "", {}, {}, {}};
+                BuildResult result = {false, "", "", 0, true, true, Snapshot(), "", {}, {}, {}, {}};
                 if (!command.empty())
                 {
                     const std::string log = job.directory + "/" + job.name + ".build";
@@ -2740,7 +2829,14 @@ namespace hrcpp
                 for (const std::string& object : own)
                 {
                     detail::Starts& now = result.starts[object] = detail::readStarts(object);
-                    const std::string name = detail::changedStart(program->starts[object], now, constructs);
+                    const detail::Starts& before = program->starts[object];
+                    for (const auto& function : now)
+                    {
+                        const auto old = before.find(function.first);
+                        if (function.first[0] == '=' && old != before.end() && old->second != function.second)
+                            result.changed.insert(function.first.substr(1));
+                    }
+                    const std::string name = detail::changedStart(before, now, constructs);
                     if (name.empty()) continue;
                     result.restart = name == "main" ? "main changed, and it is already running"
                                      : detail::isStartup(name) || name[0] == '@'
@@ -2824,6 +2920,18 @@ namespace hrcpp
         refreshModules();
 
         const auto now = std::chrono::steady_clock::now();
+#ifdef __x86_64__
+        if (!m_Replaced.empty() && now >= m_ReplacedCheck && m_RestartReason.empty())
+        {
+            const std::string name = detail::stillRunning(m_Replaced);
+            m_Replaced.clear();
+            if (!name.empty()) // such as a loop that never returns: the new code would never run
+            {
+                m_RestartReason = "a thread is still running the old " + name;
+                return restartProgram();
+            }
+        }
+#endif
         if (!m_RestartReason.empty())
         {
             // With a build command the program is ready; a build tool of its own may still be linking.
@@ -2943,7 +3051,8 @@ namespace hrcpp
             return false;
         }
         if (!m_ObjectDirectories.empty()) refreshModules(); // one may have closed while the build ran
-        if (result.patch ? !applyPatch(result.library, result.targets) : !swapModule(result)) return false;
+        if (result.patch ? !applyPatch(result.library, result.targets, result.changed) : !swapModule(result))
+            return false;
         if (m_Types) // a later change to what this patch brought must be noticed too
         {
             for (int id : result.targets)
@@ -3044,7 +3153,8 @@ namespace hrcpp
 
     // ---- Patching -----------------------------------------------------------------------------
 
-    bool HotReloader::applyPatch(const std::string& library, const std::set<int>& targets)
+    bool HotReloader::applyPatch(const std::string& library, const std::set<int>& targets,
+                                 const std::set<std::string>& changed)
     {
 #ifdef __x86_64__
         const std::vector<detail::Symbol> symbols = detail::readSymbols(library);
@@ -3148,6 +3258,8 @@ namespace hrcpp
                 {
                     detail::planRedirect(copy.address, copy.size, address, writes);
                     replaced.insert(copy.module);
+                    const std::string name = symbol.key.substr(separator == std::string::npos ? 0 : separator + 1);
+                    if (changed.count(name)) m_Replaced.push_back({copy.address, copy.size, name});
                 }
             if (replaced.empty()) replaced.insert(targets.empty() ? 0 : *targets.begin()); // a new function
             const bool room = detail::hasRoomForJump(address, symbol.size);
@@ -3156,6 +3268,7 @@ namespace hrcpp
         }
         for (const auto& function : added)
             m_Functions[function.first].push_back(function.second);
+        m_ReplacedCheck = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         return detail::commit(writes, m_Overwritten) ||
                fail("cannot patch: a thread would not pause, or the system does not allow writable code");
 #else
