@@ -166,7 +166,7 @@ static void layouts()
         const detail::Layouts before = read(first, flags, &unit);
         CHECK(before.count("game::World") && before.count("Point"));
         CHECK(unit.source.find("/a.cpp") != std::string::npos);
-        CHECK(unit.flags.find("-g") != std::string::npos);
+        CHECK(!unit.flags.empty()); // GCC writes its flags there, Clang its name and version
         CHECK(detail::changedLayout(before, read(first, flags, nullptr)).empty());
         CHECK(detail::changedLayout(before, read(renamed, flags, nullptr)) == "game::World");
         CHECK(detail::changedLayout(before, read(grown, flags, nullptr)) == "Point");
