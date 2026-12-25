@@ -1,0 +1,3 @@
+watch = .
+build = sleep 2; make HRCPP=
+objects = .

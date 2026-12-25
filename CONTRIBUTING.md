@@ -44,7 +44,8 @@ cmake -S . -B build-asan -DCMAKE_CXX_FLAGS="-g -fsanitize=address,undefined"
 cmake --build build-asan && ASAN_OPTIONS=detect_leaks=0 ./build-asan/reload_test
 ```
 
-Use `-fsanitize=thread` the same way. Leak detection is off because patching
+`-fsanitize=thread` works for the module tests, not for patching, which cannot
+pause its threads. Leak detection is off because patching
 leaks by design (see the README).
 
 ## Changes

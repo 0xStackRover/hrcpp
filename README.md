@@ -70,8 +70,8 @@ hrcpp -w src -w include -b "cmake --build build -j" -- ./build/app --port 8080
 It rebuilds on changes to C, C++, Rust, Go, Zig, D, Odin, Nim, Swift and CMake
 files, Makefiles, `Cargo.toml` and `go.mod`; add others with `-e`. If the build
 fails, the old program keeps running. Hidden directories and CMake and Cargo
-build trees are not watched; skip others with `-x NAME`. The program's standard
-input is closed. `.hrcpp` runs commands, so read it before running `hrcpp` in a
+build trees are not watched; skip others with `-x NAME`. What you type reaches
+the program through a pipe, so it is not a terminal. `.hrcpp` runs commands, so read it before running `hrcpp` in a
 project you do not trust.
 
 ### As a daemon
@@ -199,9 +199,8 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
   reset when their file is recompiled.
 - Constructors of the globals in a recompiled file run again. The values are
   restored, but side effects repeat and what they allocate leaks.
-- A global or vtable that changes size is refused: call `build()`. A changed
-  layout of **heap** objects is **not** detected and corrupts them, so call
-  `build()` after changing a class's members.
+- A changed type layout reloads the whole module, which resets its globals. A
+  global or vtable that changes size is refused: call `build()`.
 - No other thread may be running module code during `update()`.
 - Module functions are built with `-fno-inline`, so they run slower. In files
   that share a name, stored pointers to `static` functions keep the old code.
@@ -253,13 +252,14 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
 | [Decisions](docs/adr/README.md) | why it works that way |
 | [Conventions](docs/CONVENTIONS.md) | rules for the code |
 | [Contributing](CONTRIBUTING.md) | build, test, propose a change |
+| [Changelog](CHANGELOG.md) | what changed in each release |
 
 ## To do
 
 - [ ] Try patching on a real large engine (a generated 500-file project works)
 - [ ] Read the types of a very large program faster
 - [ ] Notice an edit to a loop in another thread that never returns
-- [ ] Thread sanitizer run for patching
+- [ ] Patch a program built with ThreadSanitizer
 - [ ] Attach to a program that is already running
 - [ ] Patching for compiled languages other than C and C++
 - [ ] macOS and Windows

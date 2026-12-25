@@ -51,7 +51,7 @@ ship. If the build makes several programs, name one with `run = ...`.
 | You change | hrcpp |
 |---|---|
 | Code | patches the running program; globals keep their values |
-| `main`, or a global's starting value | restarts it: neither can be taken over while running |
+| `main`, or a global's starting value or constructor | restarts it: neither can be taken over while running |
 | A plugin opened with `dlopen` | patches that plugin, not others with the same names |
 | The members or layout of a type | restarts it |
 | A build file, flags, a linked library | builds everything and restarts it |
@@ -132,8 +132,10 @@ while (running) { reloader.update(); /* ... */ }
 - `static` variables in a changed file start again from their initial value.
 - Threads are paused with a real-time signal (`SIGRTMAX-3`): do not use or block
   it. A `sleep` or `epoll_wait` in progress may return early.
-- A function that never returns, such as your main loop, keeps running its old
-  body until it is called again.
+- A function that never returns keeps running its old body; hrcpp restarts for
+  `main`, but cannot see such a loop in another thread.
+- A program built with `-fsanitize=thread` cannot be patched: its threads cannot
+  all be paused.
 
 ## Reload inside a running program
 
@@ -321,7 +323,9 @@ include; with your own build command, write `extern "C"` or include `hrcpp.h`.
 | Old behaviour after a reload | The library was not unloaded: build it with `-fno-gnu-unique` (GCC), and stop the module's threads. |
 | Crash after a reload | A pointer, vtable, `std::function` or string literal from the old module is still in use, or a shared struct changed. Restart. |
 | `the build command did not produce ...` | The second argument of `setBuildCommand` is not the file your build writes. |
-| `restarting: ... has no debug information` | Compile with `-g`, and have `readelf` on `PATH`. |
+| `restarting: cannot read the types` | Compile with `-g` (with Clang, `-gdwarf-4` too), and have `readelf` on `PATH`. |
+| `restarting: main changed` or `... starting value ... changed` | Expected: a patch cannot show these edits. Save your state with `hrcpp_save`. |
+| `restarting: two loaded libraries define ...` | Two plugins share a global name; give each its own. |
 | `no replaceable functions` | The program was built without `-fpatchable-function-entry=16`, or was stripped. |
 | `cannot patch: a thread would not pause` | A thread blocks `SIGRTMAX-3`. |
 | `undefined symbol` while patching | Link the program with `-rdynamic`. |

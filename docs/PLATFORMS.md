@@ -13,7 +13,7 @@
 | **macOS** | **Not supported** | The build stops with an error |
 | **Windows** (native) | **Not supported** | The build stops with an error |
 
-The Ubuntu runs for 20.04, 22.04 and 26.04 were in containers, last on 2026-12-24.
+The Ubuntu runs for 20.04, 22.04 and 26.04 were in containers, last on 2026-12-25.
 There is no automatic check, so run the tests after changing anything
 ([CONTRIBUTING](../CONTRIBUTING.md)).
 

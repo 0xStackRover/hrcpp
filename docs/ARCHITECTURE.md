@@ -13,7 +13,7 @@ flowchart TB
     pause --> jump[Write jumps from old functions to new]
     jump --> run([Same process, same globals])
     engine -- error --> keep([Old code keeps running])
-    engine -- layout changed --> restart([Save state, start the new program])
+    engine -- cannot be patched in --> restart([Save state, start the new program])
 ```
 
 | | `hrcpp` command (`tools/hrcpp.cpp`) | `HotReloader` (`include/hrcpp.h`) |
@@ -54,7 +54,7 @@ The code is in this order:
 | Watching | `scan`, `startScan`, `update`, `build` |
 | Building | `startBuild`, `compileAndLink`, `compileObject`, `link` |
 | Loading | `load`, `swapModule`, `unload` |
-| Patching | `attach`, `updateProgram`, `startProgramPatch`, `applyPatch` |
+| Patching | `attach`, `addModules`, `refreshModules`, `updateProgram`, `startProgramPatch`, `applyPatch` |
 
 ## Threads
 
@@ -86,5 +86,11 @@ functions and globals of the program and its libraries, `startProgramPatch`
 links the object files that differ, and `applyPatch` redirects the functions
 while `pauseThreads` holds the other threads outside the bytes being written.
 `tools/agent.cpp` is the helper the command preloads; it attaches before `main`.
+
+Libraries the program opens or closes later are noticed from the loader's
+counters (`refreshModules`). A patch redirects functions only in the binaries its
+source was built into. Before linking, `startProgramPatch` compares type layouts,
+and `main` and the globals' starting values (`readStarts`); a difference means a
+restart, since a patch would corrupt memory or change nothing.
 
 Reasons for these choices are in [the decision records](adr/README.md).
