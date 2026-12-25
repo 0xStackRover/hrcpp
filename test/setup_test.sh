@@ -435,6 +435,18 @@ stop
 unset CXXFLAGS
 echo "ok namesakes"
 
+# A build that puts -fPIE last: said at the start, and a change restarts.
+project pie
+printf 'int seen = 0;\nint step() { return 1; }\n' > world.cpp
+printf '#include <cstdio>\n#include <unistd.h>\nextern int seen;\nint step();\nint main() { for (;;) { seen += step(); std::printf("step %%d\\n", step()); std::fflush(stdout); usleep(100000); } }\n' > main.cpp
+printf 'app: main.o world.o\n\t$(CXX) main.o world.o -o app\n%%.o: %%.cpp\n\t$(CXX) $(CXXFLAGS) -fPIE -c $< -o $@\n' > Makefile
+start
+wait_for "was built without -fPIC"
+sed -i 's/return 1/return 2/' world.cpp
+wait_for "step 2"
+stop
+echo "ok position independent executable objects"
+
 # Objects built without the flags: say so instead of doing nothing.
 project stale
 printf 'app: main.o world.o\n\t$(CXX) main.o world.o -o app\n%%.o: %%.cpp world.h\n\t$(CXX) $(CXXFLAGS) -c $< -o $@\n' > Makefile

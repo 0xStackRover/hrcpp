@@ -1302,6 +1302,25 @@ namespace hrcpp
                     return std::hash<std::string>()(content);
                 };
 
+                // Code that reaches another file's symbol directly, as -fPIE code does, cannot be linked
+                // into a shared library. "!" marks such an object.
+                for (const Elf64_Shdr& fixes : sections)
+                {
+                    if (fixes.sh_type != SHT_RELA || fixes.sh_info >= sections.size() ||
+                        !(sections[fixes.sh_info].sh_flags & SHF_EXECINSTR))
+                        continue;
+                    for (std::size_t i = 0; i < fixes.sh_size / sizeof(Elf64_Rela); ++i)
+                    {
+                        Elf64_Rela fix;
+                        std::memcpy(&fix, file.data() + fixes.sh_offset + i * sizeof fix, sizeof fix);
+                        if (ELF64_R_TYPE(fix.r_info) != R_X86_64_PC32 || ELF64_R_SYM(fix.r_info) >= symbols.size())
+                            continue;
+                        const Elf64_Sym& used = symbols[ELF64_R_SYM(fix.r_info)];
+                        if (used.st_shndx == SHN_UNDEF && ELF64_ST_VISIBILITY(used.st_other) == STV_DEFAULT)
+                            starts["!"] = 0;
+                    }
+                }
+
                 for (std::size_t i = 0; i < symbols.size(); ++i)
                 {
                     const Elf64_Sym& symbol = symbols[i];
@@ -2407,8 +2426,17 @@ namespace hrcpp
             const Snapshot objects = m_Objects;
             *m_Reading = std::async(std::launch::async, [types, previous, objects]() {
                              previous.wait();
+                             std::string direct;
                              for (const auto& object : objects)
-                                 types->starts[object.first] = detail::readStarts(object.first);
+                             {
+                                 detail::Starts& starts = types->starts[object.first];
+                                 starts = detail::readStarts(object.first);
+                                 if (direct.empty() && starts.count("!")) direct = object.first;
+                             }
+                             if (!direct.empty()) // said now, not at the first edit
+                                 detail::note("error: " + direct +
+                                              " was built without -fPIC (does -fPIE follow it?), so a change to "
+                                              "it restarts the program instead of patching it");
                          }).share();
         }
         m_Attached = true;
