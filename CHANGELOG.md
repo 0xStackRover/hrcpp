@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0 (2026-12-25)
+
+- **Fixes 0.6.0:** with `readelf` 2.41 or newer (Ubuntu 24.04 and later), a member
+  changed to another type of the same size was patched into the old data. hrcpp
+  now reads the debug information itself, and needs no binutils.
+- **Fixes 0.6.0:** an edit to the constructor of a global object was ignored.
+- Reading types is about ten times faster on a large program.
+- `hrcpp attach PID` patches a program that is already running (needs gdb).
+- Restarts when a thread stays inside a function that changed.
+- Patches programs built with ThreadSanitizer.
+- Says at the start when a build's `-fPIE` keeps its objects out of patches.
+- A Rust example.
+
+Tried on Godot's editor.
+
 ## 0.6.0 (2026-12-25)
 
 - `hrcpp` alone sets up and hot reloads a Make or CMake project.

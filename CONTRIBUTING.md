@@ -30,7 +30,8 @@ Repeat with the other compiler: `CXX=clang++ cmake -S . -B build-clang`.
 | `patch_test` | function patching (x86-64) |
 | `soak_test` | 100 reloads with no leaked maps or files; `soak_test 1000` for more |
 | `program_test` | patching a running multithreaded program: command, library, own build tool |
-| `setup_test` | `hrcpp` alone on Make and CMake; every kind of edit, saved state |
+| `setup_test` | `hrcpp` alone on Make, CMake and C; restarts, plugins, attach (with gdb) |
+| `edits_test` | one edit after another to a running program: none may be ignored |
 | `cli_test` | the command: restart, daemon, `init`, `.hrcpp`, bad input |
 | `examples_test` | every example, `install.sh`, `find_package`, pkg-config |
 
@@ -44,9 +45,9 @@ cmake -S . -B build-asan -DCMAKE_CXX_FLAGS="-g -fsanitize=address,undefined"
 cmake --build build-asan && ASAN_OPTIONS=detect_leaks=0 ./build-asan/reload_test
 ```
 
-`-fsanitize=thread` works for the module tests, not for patching, which cannot
-pause its threads. Leak detection is off because patching
-leaks by design (see the README).
+ThreadSanitizer builds (`-DCMAKE_CXX_FLAGS="-g -fsanitize=thread"`) run the
+library tests, patching included. Leak detection is off under AddressSanitizer
+because patching leaks by design (see the README).
 
 ## Changes
 
