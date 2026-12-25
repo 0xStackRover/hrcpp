@@ -75,7 +75,7 @@ refused usage: -w
 refused "cannot watch" -w no-such-directory -b true
 refused "no daemon" stop
 mkdir bad && cd bad
-refused usage: # nothing to do and no .hrcpp
+refused "nothing to set up" # nothing to set up and no .hrcpp
 printf 'biuld = make\n' > .hrcpp
 refused "line 1"
 cd ..

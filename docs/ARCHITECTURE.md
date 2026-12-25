@@ -13,6 +13,7 @@ flowchart TB
     pause --> jump[Write jumps from old functions to new]
     jump --> run([Same process, same globals])
     engine -- error --> keep([Old code keeps running])
+    engine -- layout changed --> restart([Save state, start the new program])
 ```
 
 | | `hrcpp` command (`tools/hrcpp.cpp`) | `HotReloader` (`include/hrcpp.h`) |

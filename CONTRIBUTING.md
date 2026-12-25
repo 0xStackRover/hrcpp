@@ -30,6 +30,7 @@ Repeat with the other compiler: `CXX=clang++ cmake -S . -B build-clang`.
 | `patch_test` | function patching (x86-64) |
 | `soak_test` | 100 reloads with no leaked maps or files; `soak_test 1000` for more |
 | `program_test` | patching a running multithreaded program: command, library, own build tool |
+| `setup_test` | `hrcpp` alone on Make and CMake; every kind of edit, saved state |
 | `cli_test` | the command: restart, daemon, `init`, `.hrcpp`, bad input |
 | `examples_test` | every example, `install.sh`, `find_package`, pkg-config |
 

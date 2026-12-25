@@ -13,3 +13,4 @@ number; do not rewrite an accepted one, supersede it.
 - [0008. Patch a running program from the build tool's object files](0008-patch-from-object-files.md)
 - [0009. One engine for the command and the library](0009-one-engine-two-entry-points.md)
 - [0010. Log to stderr, one line per event](0010-log-to-stderr.md)
+- [0011. Accept every edit: patch when safe, otherwise restart](0011-patch-or-restart.md)

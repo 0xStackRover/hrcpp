@@ -134,8 +134,74 @@ static void logColors()
     CHECK(std::string(detail::colorOf("program exited")).empty());
 }
 
+static void layouts()
+{
+    const std::string cu = " <0><b>: Abbrev Number: 1 (DW_TAG_compile_unit)\n"
+                           " <1><20>: Abbrev Number: 2 (DW_TAG_base_type)\n"
+                           "    <21>   DW_AT_name        : (indirect string, offset: 0x5): int\n"
+                           " <1><2d>: Abbrev Number: 3 (DW_TAG_structure_type)\n"
+                           "    <2e>   DW_AT_name        : World\n"
+                           "    <32>   DW_AT_byte_size   : 4\n"
+                           " <2><3a>: Abbrev Number: 4 (DW_TAG_member)\n"
+                           "    <3b>   DW_AT_name        : ticks\n"
+                           "    <3f>   DW_AT_type        : <0x20>\n"
+                           "    <43>   DW_AT_data_member_location: 0\n";
+    const auto read = [](const std::string& text) {
+        std::istringstream stream(text);
+        detail::Layouts types;
+        CHECK(detail::parseLayouts(stream, types));
+        return types;
+    };
+    std::string renamed = cu;
+    renamed.replace(renamed.find(": ticks"), 7, ": frame");
+    CHECK(detail::changedLayout(read(cu), read(cu)).empty());
+    CHECK(detail::changedLayout(read(cu), read(renamed)) == "World");
+    std::istringstream nothing("no debug information");
+    detail::Layouts types;
+    CHECK(!detail::parseLayouts(nothing, types));
+}
+
+#ifdef __x86_64__
+static void roomForJump()
+{
+    const auto room = [](std::initializer_list<unsigned char> start) {
+        unsigned char code[32] = {};
+        std::copy(start.begin(), start.end(), code);
+        return detail::hasRoomForJump(reinterpret_cast<std::uintptr_t>(code), sizeof code);
+    };
+    // GCC writes sixteen single no-ops, Clang a few long ones.
+    CHECK(room({0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90}));
+    CHECK(room({0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, 0x0f, 0x1f, 0x44, 0, 0}));
+    CHECK(!room({0x90, 0xc3}));          // one no-op, as in hand-written system code
+    CHECK(!room({0x0f, 0x1f, 0, 0x55})); // alignment
+}
+#endif
+
+static void ownObjects()
+{
+    const std::vector<detail::Unit> program = {{"/p/main.cpp", "-O1"}, {"/p/a.cpp", "-O1"}};
+    const std::vector<std::pair<std::string, detail::Unit>> rebuilt = {{"test/a.o", {"/p/a.cpp", "-O0"}},
+                                                                       {"app/a.o", {"/p/a.cpp", "-O1"}},
+                                                                       {"new.o", {"/p/new.cpp", "-O1"}},
+                                                                       {"a_test.o", {"/p/a_test.cpp", "-O1"}}};
+    // new.cpp is in the rebuilt program, a_test.cpp is not
+    CHECK((detail::ownObjects(rebuilt, program, {"main.cpp", "a.cpp", "new.cpp"}) ==
+           std::vector<std::string>{"app/a.o", "new.o"}));
+}
+
+static void garbledDump()
+{
+    std::istringstream dump(" <0><b>: Abbrev Number: 1 (DW_TAG_compile_unit)\n"
+                            " <-19><c>: Abbrev Number: 2 (DW_TAG_structure_type)\n");
+    detail::Layouts layouts;
+    bool broken = false;
+    CHECK(!detail::parseLayouts(dump, layouts, nullptr, &broken));
+    CHECK(broken);
+}
+
 int main()
 {
+    garbledDump();
     paths();
     compilerText();
     files();
@@ -143,5 +209,10 @@ int main()
     lostExitStatus();
     delays();
     logColors();
+    layouts();
+    ownObjects();
+#ifdef __x86_64__
+    roomForJump();
+#endif
     std::puts("OK");
 }

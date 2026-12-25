@@ -18,6 +18,18 @@ development tool, not for shipping to your users.
 
 New here? Read the [user guide](docs/GUIDE.md).
 
+## One command
+
+In a Make or CMake project, after installing:
+
+```bash
+hrcpp
+```
+
+It sets up, builds, runs and hot reloads your program. Code changes are patched
+in; anything else restarts it, with your saved state
+([how](docs/GUIDE.md#patch-the-running-program)).
+
 ## Install
 
 ```bash
@@ -244,8 +256,9 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
 
 ## To do
 
-- [ ] Try patching on a large engine and measure the delay
-- [ ] Detect changed class layouts (today: restart yourself)
+- [ ] Try patching on a real large engine (a generated 500-file project works)
+- [ ] Read the types of a very large program faster
+- [ ] Patch plugins opened with `dlopen`
 - [ ] Thread sanitizer run for patching
 - [ ] Attach to a program that is already running
 - [ ] Patching for compiled languages other than C and C++

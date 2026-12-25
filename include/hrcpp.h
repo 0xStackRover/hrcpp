@@ -26,7 +26,9 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -60,6 +62,7 @@ namespace hrcpp
             std::vector<std::string> watch, excluded, extensions, objects;
             std::string build, run;
         };
+        struct ProgramTypes; // what the running program was built from
     } // namespace detail
 
     // Compiles the watched sources into one shared library and reloads it on change.
@@ -155,9 +158,12 @@ namespace hrcpp
             std::string library; // empty: nothing to load
             std::string log;
             int compiled;
-            bool patch;       // the library holds only the recompiled files
-            bool patchable;   // built so that a later patch can be applied to it
-            Snapshot objects; // patchProgram: the object files this covers
+            bool patch;          // the library holds only the recompiled files
+            bool patchable;      // built so that a later patch can be applied to it
+            Snapshot objects;    // patchProgram: the object files this covers
+            std::string restart; // patchProgram: why this change cannot be patched in
+            // patchProgram: the types the patch brings, known once it is in.
+            std::map<std::string, std::set<std::string>> types;
         };
         struct Object
         {
@@ -204,7 +210,9 @@ namespace hrcpp
         // patchProgram
         bool attach();
         bool updateProgram();
-        std::future<BuildResult> startProgramPatch(bool runBuildCommand);
+        std::future<BuildResult> startProgramPatch(bool runBuildCommand, bool restartAfter = false);
+        bool binariesChanged();
+        bool restartProgram();
 
         // Building, on a background thread
         std::future<BuildResult> startBuild(const Snapshot& files, bool patch);
@@ -266,6 +274,16 @@ namespace hrcpp
         Snapshot m_Objects;          // as last scanned
         std::chrono::steady_clock::time_point m_ObjectsSince;
         std::chrono::steady_clock::time_point m_PatchStarted;
+        std::string m_StartDirectory;                        // where to restart it, wherever it has moved to
+        std::string m_Program;                               // the file this process was started from
+        std::map<std::string, detail::Stamp> m_Binaries;     // it and its libraries, as last seen
+        std::shared_ptr<std::shared_future<void>> m_Reading; // of the running program's types
+        std::shared_ptr<detail::ProgramTypes> m_Types;       // filled by m_Reading, then added to
+        bool m_AttachFailed = false;
+        int m_RestartsSeen = 0;      // of those the hrcpp command has asked for
+        std::string m_RestartReason; // set: restart once the program is rebuilt
+        std::chrono::steady_clock::time_point m_RestartSince;
+        bool m_ExpectRelink = false;
 
         // Watching and building
         Snapshot m_Built; // the files of the last build
@@ -429,6 +447,19 @@ namespace hrcpp
         inline bool isHeader(const std::string& path)
         {
             return hasExtension(path, " .h .hpp .hh .hxx .inl .ipp ");
+        }
+
+        inline bool isBuildFile(const std::string& path)
+        {
+            const std::string name = path.substr(path.rfind('/') + 1);
+            return name == "CMakeLists.txt" || name == "Makefile" || name == "makefile" || name == "GNUmakefile" ||
+                   hasExtension(path, " .cmake ");
+        }
+
+        // make does not notice new flags or libraries by itself.
+        inline std::string fullRebuild(const std::string& command)
+        {
+            return command.compare(0, 5, "make ") == 0 ? command + " -B" : command;
         }
 
         inline void erase(std::vector<std::string>& values, const std::string& value)
@@ -599,7 +630,7 @@ namespace hrcpp
         };
 
         // Defined functions and global data of a library this process just linked.
-        inline std::vector<Symbol> readSymbols(const std::string& path)
+        inline std::vector<Symbol> readSymbols(const std::string& path, std::set<std::string>* sources = nullptr)
         {
             const std::string file = readBinary(path);
             std::vector<Symbol> symbols;
@@ -623,7 +654,11 @@ namespace hrcpp
                     const int type = ELF64_ST_TYPE(symbol.st_info);
                     const bool local = ELF64_ST_BIND(symbol.st_info) == STB_LOCAL;
                     const std::string name = names + symbol.st_name;
-                    if (type == STT_FILE) source = name;
+                    if (type == STT_FILE)
+                    {
+                        source = name;
+                        if (sources) sources->insert(name.substr(name.rfind('/') + 1));
+                    }
                     if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx >= sections.size()) continue;
                     if (type == STT_FUNC)
                     {
@@ -664,18 +699,37 @@ namespace hrcpp
         }
 
         // True when the function starts with the no-ops of -fpatchable-function-entry=16.
+        // Bytes of the no-op instruction at `code`, or 0 when it is something else.
+        inline std::size_t nopLength(const unsigned char* code)
+        {
+            std::size_t i = 0;
+            while (i < 14 && (code[i] == 0x66 || code[i] == 0x2e))
+                ++i;
+            if (code[i] == 0x90) return i + 1;
+            if (code[i] != 0x0f || code[i + 1] != 0x1f) return 0;
+            const unsigned mode = code[i + 2] >> 6, base = code[i + 2] & 7u;
+            std::size_t length = i + 3;
+            if (mode != 3 && base == 4) ++length;
+            if (mode == 1) length += 1;
+            if (mode == 2 || (mode == 0 && base == 5)) length += 4;
+            return length;
+        }
+
+        // True when the function starts with the no-ops of -fpatchable-function-entry=16. A single
+        // no-op is not enough: hand-written system code has those, and must not be taken for ours.
         inline bool hasRoomForJump(std::uintptr_t function, std::size_t size)
         {
             const std::size_t skip = entryOffset(function, size);
             if (size < skip + JumpSize) return false;
             const unsigned char* code = reinterpret_cast<const unsigned char*>(function + skip);
-            const auto nop = [](const unsigned char* at) { return at[0] == 0x90 || (at[0] == 0x0f && at[1] == 0x1f); };
-            if (nop(code)) return true;
-            // Clang writes long no-ops, which begin with 0x66 and 0x2e prefixes.
-            std::size_t i = 0;
-            while (i < JumpSize - 2 && (code[i] == 0x66 || code[i] == 0x2e))
-                ++i;
-            return i > 0 && nop(code + i);
+            std::size_t room = 0;
+            while (room < JumpSize)
+            {
+                const std::size_t length = nopLength(code + room);
+                if (!length) return false;
+                room += length;
+            }
+            return true;
         }
 
         struct Write
@@ -863,7 +917,7 @@ namespace hrcpp
             // The program itself has no name; /proc keeps the file it was started from.
             if (modules.empty())
                 modules.push_back({"/proc/self/exe", info->dlpi_addr});
-            else if (!name.empty() && name[0] == '/')
+            else if (name.find('/') != std::string::npos) // not the kernel's vdso
                 modules.push_back({name, info->dlpi_addr});
             return 0;
         }
@@ -920,6 +974,302 @@ namespace hrcpp
             return true;
         }
 
+        // Type name -> the layouts it has. A function cannot be swapped for one that expects
+        // another layout than the data already in memory, so this is how hrcpp knows to restart.
+        using Layouts = std::map<std::string, std::set<std::string>>;
+
+        struct Unit // a compiled source file, as its debug information names it
+        {
+            std::string source, flags;
+        };
+
+        struct Die // one debug information entry, as readelf prints it
+        {
+            int depth;
+            std::size_t offset, type;
+            std::string tag, name, size, location, slot, bits, count;
+            bool declaration;
+        };
+
+        inline bool isRecord(const Die& die)
+        {
+            return die.tag == "structure_type" || die.tag == "class_type" || die.tag == "union_type";
+        }
+
+        // One compilation unit's types, added to `layouts`.
+        inline void addLayouts(std::vector<Die>& dies, Layouts& layouts)
+        {
+            std::map<std::size_t, std::size_t> at; // offset -> index
+            for (std::size_t i = 0; i < dies.size(); ++i)
+                at[dies[i].offset] = i;
+            for (const Die& die : dies) // "typedef struct { } Name" is known by the typedef
+                if (die.tag == "typedef" && at.count(die.type) && dies[at[die.type]].name.empty())
+                    dies[at[die.type]].name = die.name;
+
+            std::vector<std::string> names(dies.size()), scope;
+            for (std::size_t i = 0; i < dies.size(); ++i)
+            {
+                const Die& die = dies[i];
+                scope.resize(static_cast<std::size_t>(die.depth) + 1);
+                std::string prefix;
+                for (int depth = 0; depth < die.depth; ++depth)
+                    prefix += scope[static_cast<std::size_t>(depth)];
+                if (!die.name.empty()) names[i] = prefix + die.name;
+                const bool nests = die.tag == "namespace" || die.tag == "subprogram" || isRecord(die);
+                scope.back() = nests ? die.name + "::" : "";
+            }
+
+            std::function<std::string(std::size_t)> members;
+            std::function<std::string(std::size_t, int)> type = [&](std::size_t offset, int limit) -> std::string {
+                const auto found = at.find(offset);
+                if (found == at.end() || limit > 16) return "void";
+                const std::size_t i = found->second;
+                const Die& die = dies[i];
+                if (die.tag == "pointer_type") return type(die.type, limit + 1) + "*";
+                if (die.tag == "reference_type" || die.tag == "rvalue_reference_type")
+                    return type(die.type, limit + 1) + "&";
+                if (die.tag == "array_type")
+                {
+                    std::string text = type(die.type, limit + 1);
+                    for (std::size_t c = i + 1; c < dies.size() && dies[c].depth > die.depth; ++c)
+                        text += "[" + dies[c].count + "]";
+                    return text;
+                }
+                if (die.tag == "typedef" || die.tag == "const_type" || die.tag == "volatile_type")
+                    return type(die.type, limit + 1);
+                if (!names[i].empty()) return names[i];
+                return isRecord(die) && limit < 8 ? "{" + members(i) + "}" : die.tag;
+            };
+            members = [&](std::size_t record) -> std::string {
+                std::string text = dies[record].size + ";";
+                for (std::size_t c = record + 1; c < dies.size() && dies[c].depth > dies[record].depth; ++c)
+                {
+                    const Die& member = dies[c];
+                    if (member.depth != dies[record].depth + 1 || member.declaration) continue;
+                    if (member.tag == "member" || member.tag == "inheritance")
+                        text += member.name + "@" + member.location + member.bits + ":" + type(member.type, 1) + ";";
+                }
+                for (std::size_t c = record + 1; c < dies.size() && dies[c].depth > dies[record].depth; ++c)
+                    if (dies[c].depth == dies[record].depth + 1 && !dies[c].slot.empty())
+                        text += "virtual " + dies[c].name + "@" + dies[c].slot + ";";
+                return text;
+            };
+            for (std::size_t i = 0; i < dies.size(); ++i)
+                if (isRecord(dies[i]) && !dies[i].declaration && !names[i].empty())
+                    layouts[names[i]].insert(members(i));
+            dies.clear();
+        }
+
+        // Reads the output of "readelf --debug-dump=info". False when there is no debug information.
+        // An old readelf loses its place in newer DWARF and prints nonsense, seen as a negative
+        // depth: then nothing it says can be trusted, and `broken` is set.
+        inline bool parseLayouts(std::istream& dump, Layouts& layouts, std::vector<Unit>* units = nullptr,
+                                 bool* broken = nullptr)
+        {
+            std::vector<Die> dies;
+            bool any = false;
+            std::string name, directory, flags; // of the unit being read
+            const auto endUnit = [&]() {
+                if (units && !name.empty())
+                    units->push_back({name[0] == '/' || directory.empty() ? name : directory + "/" + name, flags});
+                name.clear();
+                directory.clear();
+                flags.clear();
+            };
+            for (std::string line; std::getline(dump, line);)
+            {
+                const std::size_t tag = line.find("(DW_TAG_");
+                if (tag != std::string::npos && line.find(">: Abbrev Number:") != std::string::npos)
+                {
+                    const std::size_t open = line.find('<'), middle = line.find("><", open);
+                    if (middle == std::string::npos) continue;
+                    Die die = {std::atoi(line.c_str() + open + 1),
+                               std::strtoul(line.c_str() + middle + 2, nullptr, 16),
+                               0,
+                               line.substr(tag + 8, line.find(')', tag) - tag - 8),
+                               "",
+                               "",
+                               "",
+                               "",
+                               "",
+                               "",
+                               false};
+                    if (die.depth < 0 || die.depth > 1000)
+                    {
+                        if (broken) *broken = true;
+                        return false;
+                    }
+                    if (die.depth == 0)
+                    {
+                        endUnit();
+                        addLayouts(dies, layouts);
+                        any = true;
+                    }
+                    dies.push_back(die);
+                    continue;
+                }
+                const std::size_t attribute = line.find("DW_AT_");
+                const std::size_t colon = line.find(": ", attribute);
+                if (attribute == std::string::npos || colon == std::string::npos || dies.empty()) continue;
+                const std::string key =
+                    line.substr(attribute + 6, line.find_first_of(" \t:", attribute) - attribute - 6);
+                std::string value = line.substr(colon + 2);
+                if (value.compare(0, 1, "(") == 0 && value.find("): ") != std::string::npos)
+                    value = value.substr(value.find("): ") + 3); // "(indirect string, offset: 0x1): name"
+                while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+                    value.pop_back();
+                Die& die = dies.back();
+                if (die.depth == 0)
+                {
+                    if (key == "name") name = value;
+                    if (key == "comp_dir") directory = value;
+                    if (key == "producer") flags = value;
+                }
+                if (key == "name") die.name = value;
+                if (key == "byte_size") die.size = value;
+                if (key == "data_member_location") die.location = value;
+                if (key == "vtable_elem_location") die.slot = value;
+                if (key == "bit_size" || key == "bit_offset" || key == "data_bit_offset") die.bits += "," + value;
+                if (key == "upper_bound" || key == "count") die.count = value;
+                if (key == "declaration") die.declaration = true;
+                if (key == "type" && value.compare(0, 3, "<0x") == 0)
+                    die.type = std::strtoul(value.c_str() + 1, nullptr, 16);
+            }
+            endUnit();
+            addLayouts(dies, layouts);
+            return any;
+        }
+
+        class PipeBuffer : public std::streambuf // the read end of a pipe, as a stream
+        {
+          public:
+            explicit PipeBuffer(int file) : m_File(file) {}
+
+          protected:
+            int_type underflow() override
+            {
+                ssize_t got;
+                do
+                    got = read(m_File, m_Data, sizeof m_Data);
+                while (got < 0 && errno == EINTR);
+                if (got <= 0) return traits_type::eof();
+                setg(m_Data, m_Data, m_Data + got);
+                return traits_type::to_int_type(*gptr());
+            }
+
+          private:
+            int m_File;
+            char m_Data[65536];
+        };
+
+        // shortcut: asks readelf (part of binutils, next to every compiler) and reads its text as
+        // it comes; parse DWARF here if attaching to a very large program takes too long.
+        inline bool readLayouts(const std::string& binary, Layouts& layouts, std::vector<Unit>* units = nullptr,
+                                bool* broken = nullptr)
+        {
+            int ends[2];
+            if (pipe2(ends, O_CLOEXEC) != 0) return false; // no other child may hold the write end
+            std::vector<std::string> words = {"readelf", "--debug-dump=info", "--wide", binary};
+            std::vector<char*> argv;
+            for (std::string& word : words)
+                argv.push_back(&word[0]);
+            argv.push_back(nullptr);
+            posix_spawn_file_actions_t actions;
+            posix_spawn_file_actions_init(&actions);
+            posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+            posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+            pid_t child = 0;
+            const int error = posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ);
+            posix_spawn_file_actions_destroy(&actions);
+            close(ends[1]);
+            bool found = false;
+            if (error == 0)
+            {
+                PipeBuffer buffer(ends[0]);
+                std::istream dump(&buffer);
+                found = parseLayouts(dump, layouts, units, broken);
+                dump.ignore(std::numeric_limits<std::streamsize>::max()); // or readelf blocks on a full pipe
+                while (waitpid(child, nullptr, 0) < 0 && errno == EINTR)
+                {
+                }
+            }
+            close(ends[0]);
+            return found;
+        }
+
+        struct TypesRead // of one object file
+        {
+            bool ok;
+            Layouts layouts;
+            std::vector<Unit> units;
+        };
+
+        // Several object files at once: a changed header can rebuild thousands.
+        inline std::vector<TypesRead> readAllLayouts(const std::vector<std::string>& objects, unsigned jobs)
+        {
+            std::vector<TypesRead> results(objects.size());
+            std::atomic<std::size_t> next(0);
+            const auto work = [&]() {
+                for (std::size_t i; (i = next++) < objects.size();)
+                    results[i].ok = readLayouts(objects[i], results[i].layouts, &results[i].units);
+            };
+            std::vector<std::thread> threads;
+            for (std::size_t i = 1; i < std::min<std::size_t>(jobs, objects.size()); ++i)
+                threads.emplace_back(work);
+            work();
+            for (std::thread& thread : threads)
+                thread.join();
+            return results;
+        }
+
+        // The first type that no longer looks as it did, or "".
+        inline std::string changedLayout(const Layouts& before, const Layouts& after)
+        {
+            for (const auto& type : after)
+            {
+                const auto old = before.find(type.first);
+                if (old == before.end()) continue;
+                for (const std::string& layout : type.second)
+                    if (!old->second.count(layout)) return type.first;
+            }
+            return "";
+        }
+
+        struct ProgramTypes // what the running program was built from
+        {
+            Layouts layouts;
+            std::vector<Unit> units;
+            bool broken; // part of it could not be read
+        };
+
+        // Of the rebuilt objects, those that belong in this program. A build may also rebuild tests
+        // and tools. A source the program did not have is a new file if `linked`, the names of the
+        // sources of the rebuilt program, holds it.
+        inline std::vector<std::string> ownObjects(const std::vector<std::pair<std::string, Unit>>& objects,
+                                                   const std::vector<Unit>& program,
+                                                   const std::set<std::string>& linked)
+        {
+            std::map<std::string, std::string> known; // source -> flags it was built with
+            for (const Unit& unit : program)
+                known[unit.source] += "\n" + unit.flags + "\n";
+            std::map<std::string, std::pair<std::string, bool>> chosen; // source -> object, same flags
+            for (const auto& object : objects)
+            {
+                const std::string& source = object.second.source;
+                const auto unit = known.find(source);
+                if (unit == known.end() && !linked.count(source.substr(source.rfind('/') + 1))) continue;
+                const bool sameFlags =
+                    unit != known.end() && unit->second.find("\n" + object.second.flags + "\n") != std::string::npos;
+                const auto old = chosen.find(source);
+                if (old == chosen.end() || (sameFlags && !old->second.second))
+                    chosen[source] = {object.first, sameFlags};
+            }
+            std::vector<std::string> paths;
+            for (const auto& one : chosen)
+                paths.push_back(one.second.first);
+            return paths;
+        }
+
         // How long to wait before looking at the files again. Ten times as long as looking took, so
         // that a big tree does not keep a core busy, but never more than two seconds.
         inline std::chrono::steady_clock::duration scanDelay(std::chrono::steady_clock::duration took,
@@ -941,7 +1291,11 @@ namespace hrcpp
         }
     } // namespace detail
 
-    HotReloader::HotReloader() : m_Compiler(HRCPP_COMPILER), m_BuildDirectory(detail::makeBuildDirectory()) {}
+    HotReloader::HotReloader() : m_Compiler(HRCPP_COMPILER), m_BuildDirectory(detail::makeBuildDirectory())
+    {
+        char directory[4096];
+        if (getcwd(directory, sizeof directory)) m_StartDirectory = directory;
+    }
 
     HotReloader::~HotReloader()
     {
@@ -1091,7 +1445,8 @@ namespace hrcpp
                 }
                 const bool source = !current.headersOnly && (detail::isSource(entry.path) ||
                                                              detail::hasExtension(entry.path, extensions.c_str()));
-                if (source || detail::isHeader(entry.path)) files[entry.path] = entry.stamp;
+                if (source || detail::isHeader(entry.path) || detail::isBuildFile(entry.path))
+                    files[entry.path] = entry.stamp;
             }
         }
         return files;
@@ -1174,13 +1529,14 @@ namespace hrcpp
             const bool built = detail::execute({"/bin/sh", "-c", command}, log);
             const std::string messages = detail::readFile(log);
             std::remove(log.c_str());
-            if (!built) return {false, library, messages, 0, false, false, Snapshot()};
+            if (!built) return {false, library, messages, 0, false, false, Snapshot(), "", {}};
 
             // A copy under a new name: the loader would hand back the old library for the same file.
             std::ifstream from(output, std::ios::binary);
             if (!from || !(std::ofstream(library, std::ios::binary) << from.rdbuf()))
-                return {false, library, "the build command did not produce " + output, 0, false, false, Snapshot()};
-            return {true, library, "", 0, false, false, Snapshot()};
+                return {false, library, "the build command did not produce " + output, 0, false, false, Snapshot(),
+                        "",    {}};
+            return {true, library, "", 0, false, false, Snapshot(), "", {}};
         });
     }
 
@@ -1199,7 +1555,8 @@ namespace hrcpp
         if (m_Patching)
         {
             flags << "-fpatchable-function-entry=16\n-fno-inline\n";
-            // Clang before 11 has no such flag, and keeps calls interposable anyway.
+            flags << "-gdwarf-4\n"; // an old readelf cannot read Clang's newer default
+                                    // Clang before 11 has no such flag, and keeps calls interposable anyway.
 #if !defined(__clang__) || __clang_major__ >= 11
             flags << "-fsemantic-interposition\n";
 #endif
@@ -1228,8 +1585,8 @@ namespace hrcpp
 
     HotReloader::BuildResult HotReloader::compileAndLink(const CompileJob& job, Cache& cache)
     {
-        BuildResult result = {false,     job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable,
-                              Snapshot()};
+        BuildResult result = {
+            false, job.directory + "/" + job.name + ".so", "", 0, job.patch, job.patchable, Snapshot(), "", {}};
         const std::vector<std::pair<std::string, Object*>> stale = findStaleObjects(job, cache);
         if (cache.objects.empty())
         {
@@ -1237,10 +1594,36 @@ namespace hrcpp
             return result;
         }
         result.compiled = static_cast<int>(stale.size());
+        // What the loaded code expects, read before the compiler overwrites it.
+        std::vector<std::string> previous;
+        for (const auto& object : stale)
+            if (job.patch && object.second->loaded) previous.push_back(object.second->path);
+        detail::Layouts before, after;
+        bool readable = true;
+        for (const detail::TypesRead& read : detail::readAllLayouts(previous, job.jobs))
+        {
+            readable = readable && read.ok;
+            for (const auto& type : read.layouts)
+                before[type.first].insert(type.second.begin(), type.second.end());
+        }
         result.log = compileObjects(job, stale);
         if (!result.log.empty()) return result;
 
+        CompileJob whole = job;
         if (job.patch)
+        {
+            std::vector<std::string> current;
+            for (const auto& object : stale)
+                current.push_back(object.second->path);
+            for (const detail::TypesRead& read : detail::readAllLayouts(current, job.jobs))
+                for (const auto& type : read.layouts)
+                    after[type.first].insert(type.second.begin(), type.second.end());
+            if (!readable || !detail::changedLayout(before, after).empty())
+            {
+                whole.patch = result.patch = false; // new code must not run on old data
+            }
+        }
+        if (whole.patch)
         {
             bool anythingNew = false;
             for (const auto& object : cache.objects)
@@ -1252,7 +1635,7 @@ namespace hrcpp
                 return result;
             }
         }
-        result.ok = link(job, cache, result.library, result.log);
+        result.ok = link(whole, cache, result.library, result.log);
         return result;
     }
 
@@ -1401,17 +1784,34 @@ namespace hrcpp
     bool HotReloader::attach()
     {
         if (m_Attached) return true;
+        if (m_AttachFailed) return false; // said once
 #ifdef __x86_64__
         std::vector<detail::Module> modules;
         dl_iterate_phdr(detail::addModule, &modules);
         std::size_t patchable = 0;
+        std::vector<std::string> binaries;
         for (const detail::Module& module : modules)
         {
+            // System libraries are never patched.
+            if (module.path.compare(0, 5, "/lib/") == 0 || module.path.compare(0, 7, "/lib64/") == 0 ||
+                module.path.compare(0, 9, "/usr/lib/") == 0)
+                continue;
             const std::vector<detail::Symbol> symbols = detail::readSymbols(module.path);
             bool ours = false; // built with room for jumps; system libraries are not
             for (const detail::Symbol& symbol : symbols)
                 ours = ours || (symbol.function && detail::hasRoomForJump(module.base + symbol.value, symbol.size));
             if (!ours) continue;
+            // Absolute, for a program that changes directory while its types are read.
+            std::string name = module.path;
+            if (char* file = realpath(module.path.c_str(), nullptr))
+            {
+                name = file;
+                std::free(file);
+                detail::stampOf(name, m_Binaries[name]);
+            }
+            if (module.path == "/proc/self/exe") m_Program = name;
+            // By process id: the program as it is running, even once the build has replaced it.
+            binaries.push_back(module.path == "/proc/self/exe" ? "/proc/" + std::to_string(getpid()) + "/exe" : name);
             for (const detail::Symbol& symbol : symbols)
             {
                 const std::uintptr_t address = module.base + symbol.value;
@@ -1429,14 +1829,33 @@ namespace hrcpp
             }
         }
         if (!patchable)
-            return fail("this program has no replaceable functions: build it with "
-                        "-fpatchable-function-entry=16 and keep its symbols");
+        {
+            m_AttachFailed = true;
+            return fail("this program has no replaceable functions: build all of it with "
+                        "-fpatchable-function-entry=16 (make -B) and keep its symbols");
+        }
         // Tells a helper loaded by the hrcpp command that the program does its own patching.
         const char* trigger = std::getenv("HRCPP_TRIGGER");
         m_Trigger = trigger ? trigger : "";
-        if (!m_Trigger.empty()) detail::stampOf(m_Trigger, m_TriggerSeen);
+        if (!m_Trigger.empty())
+        {
+            detail::stampOf(m_Trigger, m_TriggerSeen);
+            m_RestartsSeen = std::atoi(detail::readFile(m_Trigger).c_str());
+        }
         m_Applied = m_Objects = scanObjects(m_ObjectDirectories);
         m_Seen = m_Built = scan(m_SourceDirectories, m_IncludeDirectories, m_Extensions, m_Excluded);
+        m_Types = std::make_shared<detail::ProgramTypes>();
+        const std::shared_ptr<detail::ProgramTypes> types = m_Types;
+        m_Reading = std::make_shared<std::shared_future<void>>(
+            std::async(std::launch::async, [binaries, types]() {
+                const auto start = std::chrono::steady_clock::now();
+                for (const std::string& binary : binaries)
+                    detail::readLayouts(binary, types->layouts, &types->units, &types->broken);
+                const auto took =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+                detail::note("read " + std::to_string(types->layouts.size()) + " types of the program in " +
+                             std::to_string(took.count()) + " ms");
+            }).share());
         m_Attached = true;
         detail::note("attached: " + std::to_string(patchable) + " replaceable functions, watching " +
                      std::to_string(m_Objects.size()) + " object files");
@@ -1447,41 +1866,146 @@ namespace hrcpp
     }
 
     // Links the object files that differ from the running code, after the build command if asked.
-    std::future<HotReloader::BuildResult> HotReloader::startProgramPatch(bool runBuildCommand)
+    std::future<HotReloader::BuildResult> HotReloader::startProgramPatch(bool runBuildCommand, bool restartAfter)
     {
         m_PatchStarted = std::chrono::steady_clock::now();
         CompileJob job = makeCompileJob(Snapshot(), false);
         job.name = "patch" + std::to_string(++m_Builds);
         job.flags = "-fPIC\n";
         job.patch = job.patchable = true;
-        const std::string command = runBuildCommand ? m_BuildCommand : "";
+        const std::string command = !runBuildCommand ? ""
+                                    : restartAfter   ? detail::fullRebuild(m_BuildCommand)
+                                                     : m_BuildCommand;
         const std::vector<std::string> directories = m_ObjectDirectories;
+        const std::string linkedProgram = m_Program;
         const Snapshot applied = m_Applied;
-        return std::async(std::launch::async, [job, command, directories, applied]() -> BuildResult {
-            BuildResult result = {false, "", "", 0, true, true, Snapshot()};
-            if (!command.empty())
+        const std::shared_future<void> reading = *m_Reading;
+        const std::shared_ptr<detail::ProgramTypes> program = m_Types; // only one patch is made at a time
+        return std::async(
+            std::launch::async,
+            [job, command, directories, linkedProgram, applied, reading, program, restartAfter]() -> BuildResult {
+                BuildResult result = {false, "", "", 0, true, true, Snapshot(), "", {}};
+                if (!command.empty())
+                {
+                    const std::string log = job.directory + "/" + job.name + ".build";
+                    const bool built = detail::execute({"/bin/sh", "-c", command}, log);
+                    result.log = detail::readFile(log);
+                    std::remove(log.c_str());
+                    if (!built) return result;
+                }
+                if (restartAfter)
+                {
+                    result.ok = true;
+                    result.restart = "the build files changed";
+                    return result;
+                }
+                Cache changed;
+                result.objects = scanObjects(directories);
+                for (const auto& object : result.objects)
+                {
+                    const auto before = applied.find(object.first);
+                    if (before == applied.end() || before->second != object.second)
+                        changed.objects[object.first] = {object.first, Snapshot(), false};
+                }
+                result.compiled = static_cast<int>(changed.objects.size());
+                result.ok = true;
+                if (changed.objects.empty()) return result;
+                reading.wait();
+                std::vector<std::string> paths;
+                for (const auto& object : changed.objects)
+                    paths.push_back(object.first);
+                std::vector<detail::TypesRead> read = detail::readAllLayouts(paths, job.jobs);
+                std::vector<std::pair<std::string, detail::Unit>> rebuilt;
+                std::map<std::string, detail::Layouts> typesOf;
+                for (std::size_t i = 0; i < paths.size(); ++i)
+                {
+                    if (program->broken || !read[i].ok || read[i].units.empty())
+                    {
+                        result.restart = "cannot read the types: compile with -g (with Clang, -gdwarf-4 too)";
+                        return result;
+                    }
+                    rebuilt.emplace_back(paths[i], read[i].units.front());
+                    typesOf[paths[i]].swap(read[i].layouts);
+                }
+                std::set<std::string> linked;
+                detail::readSymbols(linkedProgram, &linked);
+                const std::vector<std::string> own = detail::ownObjects(rebuilt, program->units, linked);
+                result.compiled = static_cast<int>(own.size());
+                if (own.empty()) return result; // only tests or tools were rebuilt
+                Cache patch;
+                for (const std::string& object : own)
+                {
+                    const std::string type = detail::changedLayout(program->layouts, typesOf[object]);
+                    if (!type.empty())
+                    {
+                        result.restart = "the layout of " + type + " changed";
+                        return result;
+                    }
+                    for (const auto& added : typesOf[object])
+                        result.types[added.first].insert(added.second.begin(), added.second.end());
+                    patch.objects[object] = changed.objects[object];
+                }
+                result.library = job.directory + "/" + job.name + ".so";
+                if (!link(job, patch, result.library, result.log))
+                    result.restart = "the patch did not link: " + result.log; // the build itself succeeded
+                return result;
+            });
+    }
+
+    // True once after the program or one of its libraries was written anew.
+    bool HotReloader::binariesChanged()
+    {
+        bool changed = false;
+        for (auto& binary : m_Binaries)
+        {
+            detail::Stamp stamp;
+            if (detail::stampOf(binary.first, stamp) && stamp != binary.second)
             {
-                const std::string log = job.directory + "/" + job.name + ".build";
-                const bool built = detail::execute({"/bin/sh", "-c", command}, log);
-                result.log = detail::readFile(log);
-                std::remove(log.c_str());
-                if (!built) return result;
+                binary.second = stamp;
+                changed = true;
             }
-            Cache changed;
-            result.objects = scanObjects(directories);
-            for (const auto& object : result.objects)
-            {
-                const auto before = applied.find(object.first);
-                if (before == applied.end() || before->second != object.second)
-                    changed.objects[object.first] = {object.first, Snapshot(), false};
-            }
-            result.compiled = static_cast<int>(changed.objects.size());
-            result.ok = true;
-            if (changed.objects.empty()) return result;
-            result.library = job.directory + "/" + job.name + ".so";
-            result.ok = link(job, changed, result.library, result.log);
-            return result;
-        });
+        }
+        return changed;
+    }
+
+    // Starts the rebuilt program in place of this one: same process id, same arguments. If it has
+    // `extern "C" void hrcpp_save(const char* file)`, that is called first, and the new run finds
+    // the file named in the environment variable HRCPP_STATE.
+    bool HotReloader::restartProgram()
+    {
+        detail::note("restarting: " + m_RestartReason);
+        m_RestartReason.clear();
+        std::string bytes = detail::readBinary("/proc/self/cmdline");
+        std::vector<char*> arguments;
+        for (std::size_t i = 0; i < bytes.size(); i += std::strlen(&bytes[i]) + 1)
+            arguments.push_back(&bytes[i]);
+        arguments.push_back(nullptr);
+
+        using Save = void (*)(const char*);
+        const Save save = reinterpret_cast<Save>(dlsym(RTLD_DEFAULT, "hrcpp_save"));
+        if (save)
+        {
+            const char* temp = std::getenv("TMPDIR");
+            std::string file = std::string(temp && *temp ? temp : "/tmp") + "/hrcpp-state-XXXXXX";
+            const int created = mkstemp(&file[0]);
+            if (created < 0) return fail("cannot create a file for the state");
+            close(created);
+            save(file.c_str());
+            setenv("HRCPP_STATE", file.c_str(), 1);
+        }
+        // The new run must not inherit this one's open files and sockets.
+        for (const detail::Entry& entry : detail::list("/proc/self/fd"))
+        {
+            const int file = std::atoi(entry.path.substr(entry.path.rfind('/') + 1).c_str());
+            if (file > 2) fcntl(file, F_SETFD, FD_CLOEXEC);
+        }
+        std::fflush(nullptr);
+        detail::removeTree(m_BuildDirectory);
+        if (!m_StartDirectory.empty() && chdir(m_StartDirectory.c_str()) != 0)
+            detail::note("error: cannot return to " + m_StartDirectory);
+        execv(m_Program.c_str(), arguments.data());
+        mkdir(m_BuildDirectory.c_str(), 0700);
+        return fail("cannot restart " + m_Program + ": " + std::strerror(errno));
     }
 
     // What makes a patch due: the hrcpp command finished a build, or our own build command is
@@ -1496,13 +2020,33 @@ namespace hrcpp
         }
 
         const auto now = std::chrono::steady_clock::now();
+        if (!m_RestartReason.empty())
+        {
+            // With a build command the program is ready; a build tool of its own may still be linking.
+            const bool built = !m_Trigger.empty() || !m_BuildCommand.empty();
+            detail::Stamp stamp;
+            const bool linked = detail::stampOf(m_Program, stamp) && stamp != m_Binaries[m_Program];
+            if (linked) m_Binaries[m_Program] = stamp, m_RestartSince = now, m_ExpectRelink = true;
+            const auto waited = now - m_RestartSince;
+            if (built || (m_ExpectRelink && waited > std::chrono::seconds(1)) || waited > std::chrono::seconds(30))
+                return restartProgram();
+            return false;
+        }
         if (!m_Trigger.empty())
         {
             detail::Stamp stamp;
             if (detail::stampOf(m_Trigger, stamp) && stamp != m_TriggerSeen)
             {
                 m_TriggerSeen = stamp;
-                m_Pending = startProgramPatch(false);
+                const int restarts = std::atoi(detail::readFile(m_Trigger).c_str());
+                if (restarts > m_RestartsSeen)
+                {
+                    m_RestartsSeen = restarts;
+                    m_RestartReason = "the build files changed";
+                    m_RestartSince = now;
+                }
+                else
+                    m_Pending = startProgramPatch(false);
             }
             return false;
         }
@@ -1513,6 +2057,17 @@ namespace hrcpp
                                   : scanObjects(m_ObjectDirectories);
         const auto after = std::chrono::steady_clock::now();
         m_NextScan = after + detail::scanDelay(after - now, std::chrono::milliseconds(200));
+        if (!building && files == m_Applied && binariesChanged())
+        {
+            if (m_ExpectRelink) // the link that follows the objects just patched in
+                m_ExpectRelink = false;
+            else
+            {
+                m_RestartReason = "the program was linked again";
+                m_RestartSince = after;
+                m_ExpectRelink = true;
+            }
+        }
         if (building)
         {
             const bool stable = files == m_Seen;
@@ -1520,8 +2075,15 @@ namespace hrcpp
             if (stable && m_Seen != m_Built)
             {
                 detail::note("changed " + detail::changes(m_Built, m_Seen) + "; building");
+                bool buildFiles = false;
+                for (const auto& file : m_Seen)
+                {
+                    const auto before = m_Built.find(file.first);
+                    buildFiles = buildFiles || (detail::isBuildFile(file.first) &&
+                                                (before == m_Built.end() || before->second != file.second));
+                }
                 m_Built = m_Seen;
-                m_Pending = startProgramPatch(true);
+                m_Pending = startProgramPatch(true, buildFiles);
             }
         }
         else if (files != m_Objects)
@@ -1558,6 +2120,18 @@ namespace hrcpp
     {
         m_Compiled = result.compiled;
         if (!result.ok) return fail("compile failed:\n" + result.log);
+        if (!result.restart.empty())
+        {
+            m_RestartReason = result.restart;
+            m_RestartSince = std::chrono::steady_clock::now();
+            return false;
+        }
+        // Nothing recompiled, yet the program was linked anew: a new library, say.
+        if (!m_ObjectDirectories.empty() && result.compiled == 0 && binariesChanged())
+        {
+            m_RestartReason = "the program was linked again";
+            m_RestartSince = std::chrono::steady_clock::now();
+        }
         if (result.library.empty()) // e.g. a file was deleted: nothing to redirect
         {
             if (!m_ObjectDirectories.empty()) m_Applied = result.objects;
@@ -1565,11 +2139,15 @@ namespace hrcpp
             return false;
         }
         if (result.patch ? !applyPatch(result.library) : !swapModule(result)) return false;
+        if (m_Types) // a later change to a type this patch added must be noticed too
+            for (const auto& type : result.types)
+                m_Types->layouts[type.first].insert(type.second.begin(), type.second.end());
         for (auto& object : m_Cache.objects)
             object.second.loaded = true;
         if (!m_ObjectDirectories.empty())
         {
             m_Applied = result.objects;
+            m_ExpectRelink = !binariesChanged(); // the build may still be linking
             const auto took = std::chrono::steady_clock::now() - m_PatchStarted;
             detail::note("patched " + std::to_string(result.compiled) + " object file(s) in " +
                          std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()) + " ms");
@@ -1672,6 +2250,12 @@ namespace hrcpp
             const auto current = m_Data.find(symbol.key);
             if (current == m_Data.end()) continue;
             const CodeRange& variable = current->second;
+            if (variable.size != symbol.size && !m_ObjectDirectories.empty())
+            {
+                m_RestartReason = "a global changed size";
+                m_RestartSince = std::chrono::steady_clock::now();
+                return false;
+            }
             if (variable.size != symbol.size)
                 return fail("cannot patch: " + symbol.key + " changed size; call build() to restart the module");
             if (symbol.writable && initializes)
@@ -1680,6 +2264,12 @@ namespace hrcpp
         }
 
         void* handle = dlopen(library.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        if (!handle && !m_ObjectDirectories.empty()) // e.g. it needs a library that is newly linked
+        {
+            m_RestartReason = std::string("cannot load the patch (") + dlerror() + ")";
+            m_RestartSince = std::chrono::steady_clock::now();
+            return false;
+        }
         if (!handle) return fail(dlerror());
         for (const auto& value : saved)
             std::memcpy(reinterpret_cast<void*>(value.first), value.second.data(), value.second.size());

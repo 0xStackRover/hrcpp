@@ -39,6 +39,8 @@ if(HRCPP_BUILD_TOOL)
     set_target_properties(hrcpp_agent PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     target_link_options(hrcpp_agent PRIVATE -Wl,-Bsymbolic)
     add_dependencies(hrcpp_cli hrcpp_agent)
+    file(RELATIVE_PATH HELPER_DIR ${CMAKE_INSTALL_FULL_BINDIR} ${CMAKE_INSTALL_FULL_LIBDIR}/hrcpp)
+    target_compile_definitions(hrcpp_cli PRIVATE HRCPP_HELPER_DIR="${HELPER_DIR}")
     install(TARGETS hrcpp_agent LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/hrcpp)
 endif()
 
@@ -59,6 +61,8 @@ if(HRCPP_BUILD_TESTS)
         if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
             add_test(NAME program_test
                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/program_test.sh $<TARGET_FILE:hrcpp_cli>)
+            add_test(NAME setup_test
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/setup_test.sh $<TARGET_FILE:hrcpp_cli>)
         endif()
         add_test(NAME cli_test COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/cli_test.sh $<TARGET_FILE:hrcpp_cli>)
     endif()

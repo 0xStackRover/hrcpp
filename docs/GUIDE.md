@@ -35,33 +35,69 @@ To run it in the background, use `hrcpp -d`, read `.hrcpp.log`, and end it with
 
 ## Patch the running program
 
-Your build tool compiles; hrcpp takes the object files it rebuilt and replaces
-those functions while the program keeps running. C and C++ on x86-64.
+In a Make or CMake project, run one command (C and C++, x86-64):
 
-**1. Add these flags** to your own build (any tool):
+```bash
+hrcpp
+```
 
-| Step | Flags |
+The first run writes `.hrcpp` with the build flags patching needs, builds, starts
+your program and keeps watching. CMake gets its own `.hrcpp-build` directory;
+Make rebuilds your objects once with the extra flags, so run `make -B` before you
+ship. If the build makes several programs, name one with `run = ...`.
+
+**What an edit does.** hrcpp picks one:
+
+| You change | hrcpp |
 |---|---|
-| Compile | `-fPIC -fpatchable-function-entry=16 -fno-inline -fsemantic-interposition` |
-| Link the program | `-rdynamic` |
+| Code | patches the running program; globals keep their values |
+| The members or layout of a type | restarts it |
+| A build file, flags, a linked library | builds everything and restarts it |
+| Anything else it cannot patch in | restarts it, and says why |
 
-Keep symbols (do not strip) and turn off link-time optimisation. Clang older
-than 11 has no `-fsemantic-interposition`; leave it out there.
+**Limits.**
 
-**2. Tell hrcpp** where the object files land, in `.hrcpp`:
+- A function that is already running, such as your main loop, keeps its old body until it is
+  called again. Statics inside patched functions start over.
+- A restart loses state unless you save it (below).
+- Plugins your program opens later with `dlopen` are not patched.
+- A CMake project is built with `-O2` added, not as your usual build type.
+- C and C++ on x86-64 only.
+
+**Large programs.** Measured on 4 cores with a generated project of 500 files (75 MB
+program): 19 s once to read its types in the background, 4 s from saving one file to
+patched, and for a header every file includes, the full rebuild plus 8 s. Types are read
+in one thread for the program, so that first number grows with its size. It has not been
+tried on a real engine.
+
+**Keeping state across a restart.** Define this in your program. It is called
+before a restart, and the new run finds the file in `HRCPP_STATE`:
+
+```cpp
+extern "C" void hrcpp_save(const char* path);       // write your state to `path`
+// at startup:
+if (const char* path = std::getenv("HRCPP_STATE")) { /* read it, then remove it */ }
+```
+
+It may be called from another thread, so guard data your program is changing.
+
+**Another build tool.** Compile with
+`-g -gdwarf-4 -fPIC -fpatchable-function-entry=16 -fno-inline -fsemantic-interposition`
+(Clang older than 11 has no last flag), link with `-rdynamic`, keep symbols, no
+link-time optimisation, and write `.hrcpp`:
 
 ```
 watch = src
-build = make -j
+build = GameGen build
 objects = build
-run = ./build/app
+run = ./build/game
 ```
 
-`build` can be any command. If your tool already rebuilds on its own, leave
-`build` out: hrcpp then watches only the object files and patches once they have
-been still for a second.
+Leave `build` out if your tool already rebuilds on its own: hrcpp then only
+watches the object files. Layout checks read the debug information with
+`readelf` (binutils); without `-g` hrcpp restarts and does not patch.
 
-**3. Run `hrcpp`** and edit:
+**Then edit:**
 
 ```
 [hrcpp 13:45:01.004] attached: 812 replaceable functions, watching 96 object files
@@ -85,11 +121,8 @@ reloader.loadConfig();             // watch, objects, build
 while (running) { reloader.update(); /* ... */ }
 ```
 
-**What patching cannot do**
+**What a patch does not do**
 
-- A changed class or struct layout is **not** detected and corrupts memory:
-  restart after changing members.
-- A global that changes size is refused.
 - `static` variables in a changed file start again from their initial value.
 - Threads are paused with a real-time signal (`SIGRTMAX-3`): do not use or block
   it. A `sleep` or `epoll_wait` in progress may return early.
@@ -282,6 +315,7 @@ include; with your own build command, write `extern "C"` or include `hrcpp.h`.
 | Old behaviour after a reload | The library was not unloaded: build it with `-fno-gnu-unique` (GCC), and stop the module's threads. |
 | Crash after a reload | A pointer, vtable, `std::function` or string literal from the old module is still in use, or a shared struct changed. Restart. |
 | `the build command did not produce ...` | The second argument of `setBuildCommand` is not the file your build writes. |
+| `restarting: ... has no debug information` | Compile with `-g`, and have `readelf` on `PATH`. |
 | `no replaceable functions` | The program was built without `-fpatchable-function-entry=16`, or was stripped. |
 | `cannot patch: a thread would not pause` | A thread blocks `SIGRTMAX-3`. |
 | `undefined symbol` while patching | Link the program with `-rdynamic`. |

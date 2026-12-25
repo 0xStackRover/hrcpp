@@ -24,15 +24,30 @@ namespace
     {
         const char* objects = std::getenv("HRCPP_OBJECTS");
         if (!objects) return;
-        // Programs without room for jumps, such as the shell that starts yours, are left alone.
+        // The program claims the process tree: what it starts (compilers, tools) is left alone. The
+        // process id stays the same across a restart.
+        const char* const claimed = std::getenv("HRCPP_PID");
+        const std::string self = std::to_string(getpid());
+        if (claimed && self != claimed) return;
+
+        // Only the program itself counts, so the shell that starts it is left alone.
         std::vector<hrcpp::detail::Module> modules;
         dl_iterate_phdr(hrcpp::detail::addModule, &modules);
         bool patchable = false;
-        for (const hrcpp::detail::Module& module : modules)
-            for (const hrcpp::detail::Symbol& symbol : hrcpp::detail::readSymbols(module.path))
-                patchable = patchable ||
-                            (symbol.function && hrcpp::detail::hasRoomForJump(module.base + symbol.value, symbol.size));
-        if (!patchable) return;
+        for (const hrcpp::detail::Symbol& symbol : hrcpp::detail::readSymbols(modules.front().path))
+            patchable = patchable || (symbol.function &&
+                                      hrcpp::detail::hasRoomForJump(modules.front().base + symbol.value, symbol.size));
+        if (!patchable)
+        {
+            char file[4096] = {};
+            const char* const project = std::getenv("HRCPP_PROJECT");
+            if (project && readlink("/proc/self/exe", file, sizeof file - 1) > 0 &&
+                std::string(file).compare(0, std::strlen(project) + 1, std::string(project) + "/") == 0)
+                hrcpp::detail::note("error: " + std::string(file) +
+                                    " was not built for patching: build all of it again (make -B)");
+            return;
+        }
+        setenv("HRCPP_PID", self.c_str(), 1);
 
         // Never destroyed: the program may still be running patched code when it exits.
         auto* reloader = new hrcpp::HotReloader;
