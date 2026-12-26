@@ -466,6 +466,49 @@ wait_for "work 3 2"
 stop
 echo "ok never-ending loop"
 
+# The same where the loop that never ends is the one calling the library's update().
+project own
+cat > main.cpp <<'END'
+#define HRCPP_IMPLEMENTATION
+#include "hrcpp.h"
+#include <cstdio>
+#include <unistd.h>
+void run(hrcpp::HotReloader& reloader)
+{
+    for (;;)
+    {
+        reloader.update();
+        std::printf("own %d\n", 1);
+        std::fflush(stdout);
+        usleep(100000);
+    }
+}
+int main()
+{
+    hrcpp::HotReloader reloader;
+    reloader.loadConfig();
+    run(reloader);
+}
+END
+printf 'app: main.o\n\t$(CXX) -rdynamic main.o -o app -pthread -ldl\n%%.o: %%.cpp\n\t$(CXX) -std=c++11 -I$(HRCPP) $(CXXFLAGS) -c $< -o $@\n' > Makefile
+printf 'watch = .\nbuild = make -s HRCPP=%s\nobjects = .\n' "$include" > .hrcpp
+export CXXFLAGS="$flags"
+make -s HRCPP="$include"
+setsid ./app > out.log 2>&1 < /dev/null &
+group=$!
+wait_for "own 1"
+sed -i 's/%d\\n", 1/%d\\n", 3/' main.cpp
+wait_for "restarting: a thread is still running the old run("
+wait_for "own 3"
+# a function that only takes a hrcpp type is the program's own: added, then changed
+sed -i 's/^void run(/static int extra(hrcpp::HotReloader\&) { return 5; }\n&/; s/%d\\n", 3/%d\\n", extra(reloader)/' main.cpp
+wait_for "own 5"
+sed -i 's/return 5;/return 6;/' main.cpp
+wait_for "own 6"
+stop
+unset CXXFLAGS
+echo "ok own loop"
+
 # A program that someone else started.
 if command -v gdb > /dev/null; then
     project attached

@@ -1,28 +1,8 @@
-# Binaries
-**/bin/
-!thirdparty/premake/bin/
-bin-int/
 build/
-build.zip
-
-# Victoria files
+*.o
+*.so
 *.log
-*.json
-*.ini
-
-# Visual Studio files and folder
-.vs/
+.hrcpp.pid
 .vscode/
-.VSCodeCounter/
-**.sln
-**.vcxproj
-**.vcxproj.filters
-**.vcxproj.user
-
-thirdparty/termcolor/
-
 # Graphify output is rebuilt locally
 graphify-out/
-.hrcpp.log
-.hrcpp.pid
-!.claude/settings.json
