@@ -12,6 +12,11 @@
 - Patches programs built with ThreadSanitizer.
 - Says at the start when a build's `-fPIE` keeps its objects out of patches.
 - A Rust example.
+- **Fixed:** a function of yours that takes a `hrcpp` type, such as
+  `HotReloader&`, was never patched.
+- **Fixed:** an object file with more than 65,279 sections restarted on every edit.
+- **Fixed:** a loop that calls `update()` itself kept running its old code.
+- A failed `hrcpp attach` exits with status 1.
 
 Tried on Godot's editor.
 

@@ -666,14 +666,34 @@ namespace hrcpp
             bool strong;   // global and not weak: meant to be defined once
         };
 
-        // False for a file cut short, such as one a linker is still writing.
-        inline bool sectionsFit(const std::vector<Elf64_Shdr>& sections, const Elf64_Ehdr& header, std::size_t size)
+        // How many sections a file has, and which holds their names. A large object file has more than
+        // the header can say, and keeps both numbers in the first section header.
+        inline std::size_t sectionCount(const Elf64_Ehdr& header, const Elf64_Shdr& first)
         {
-            if (header.e_shstrndx >= sections.size()) return false;
+            return header.e_shnum ? header.e_shnum : static_cast<std::size_t>(first.sh_size);
+        }
+        inline std::size_t sectionNameTable(const Elf64_Ehdr& header, const Elf64_Shdr& first)
+        {
+            return header.e_shstrndx == SHN_XINDEX ? first.sh_link : header.e_shstrndx;
+        }
+
+        // False for a file cut short, such as one a linker is still writing. `names` is the section
+        // that holds the sections' names.
+        inline bool readSections(const std::string& file, const Elf64_Ehdr& header, std::vector<Elf64_Shdr>& sections,
+                                 std::size_t& names)
+        {
+            Elf64_Shdr first;
+            if (header.e_shoff > file.size() || file.size() - header.e_shoff < sizeof first) return false;
+            std::memcpy(&first, file.data() + header.e_shoff, sizeof first);
+            const std::size_t count = sectionCount(header, first);
+            names = sectionNameTable(header, first);
+            if (count > (file.size() - header.e_shoff) / sizeof first || names >= count) return false;
+            sections.resize(count);
+            std::memcpy(sections.data(), file.data() + header.e_shoff, count * sizeof first);
             for (const Elf64_Shdr& section : sections)
-                if (section.sh_link >= sections.size() ||
+                if (section.sh_link >= count ||
                     (section.sh_type != SHT_NOBITS &&
-                     (section.sh_offset > size || section.sh_size > size - section.sh_offset)))
+                     (section.sh_offset > file.size() || section.sh_size > file.size() - section.sh_offset)))
                     return false;
             return true;
         }
@@ -687,11 +707,10 @@ namespace hrcpp
             Elf64_Ehdr header;
             if (file.size() < sizeof header) return symbols;
             std::memcpy(&header, file.data(), sizeof header);
-            std::vector<Elf64_Shdr> sections(header.e_shnum);
-            if (header.e_shoff + sections.size() * sizeof(Elf64_Shdr) > file.size()) return symbols;
-            std::memcpy(sections.data(), file.data() + header.e_shoff, sections.size() * sizeof(Elf64_Shdr));
-            if (!sectionsFit(sections, header, file.size())) return symbols;
-            const char* sectionNames = file.data() + sections[header.e_shstrndx].sh_offset;
+            std::vector<Elf64_Shdr> sections;
+            std::size_t nameTable = 0;
+            if (!readSections(file, header, sections, nameTable)) return symbols;
+            const char* sectionNames = file.data() + sections[nameTable].sh_offset;
 
             for (const Elf64_Shdr& table : sections)
             {
@@ -972,8 +991,8 @@ namespace hrcpp
             errno = saved;
         }
 
-        // The name of a function whose old code another thread is still in, or "". One thread at a
-        // time looks through its own stack while the others run.
+        // The name of a function whose old code a thread is still in, or "". One thread at a time
+        // looks through its own stack while the others run.
         // shortcut: unwinding in a signal handler can wait on the loader's lock, as a profiler's does.
         inline std::string stillRunning(const std::vector<Replaced>& replaced)
         {
@@ -992,11 +1011,15 @@ namespace hrcpp
             for (const Entry& task : list("/proc/self/task"))
             {
                 const pid_t thread = static_cast<pid_t>(std::atoi(task.path.c_str() + task.path.rfind('/') + 1));
-                if (thread == self) continue;
-                search.answered = false;
-                if (syscall(SYS_tgkill, getpid(), thread, signal) != 0) continue;
-                for (int waited = 0; !search.answered && waited < 1000; ++waited) // it may block the signal
-                    nanosleep(&moment, nullptr);
+                if (thread == self) // a loop of the program's own may be what calls update()
+                    _Unwind_Backtrace(searchFrame, nullptr);
+                else
+                {
+                    search.answered = false;
+                    if (syscall(SYS_tgkill, getpid(), thread, signal) != 0) continue;
+                    for (int waited = 0; !search.answered && waited < 1000; ++waited) // it may block the signal
+                        nanosleep(&moment, nullptr);
+                }
                 if (search.found >= 0) break;
             }
             if (search.found < 0) return "";
@@ -1260,11 +1283,10 @@ namespace hrcpp
             Elf64_Ehdr header;
             if (file.size() < sizeof header) return starts;
             std::memcpy(&header, file.data(), sizeof header);
-            if (header.e_shoff + header.e_shnum * sizeof(Elf64_Shdr) > file.size()) return starts;
-            std::vector<Elf64_Shdr> sections(header.e_shnum);
-            std::memcpy(sections.data(), file.data() + header.e_shoff, sections.size() * sizeof(Elf64_Shdr));
-            if (!sectionsFit(sections, header, file.size())) return starts;
-            const char* const sectionNames = file.data() + sections[header.e_shstrndx].sh_offset;
+            std::vector<Elf64_Shdr> sections;
+            std::size_t nameTable = 0;
+            if (!readSections(file, header, sections, nameTable)) return starts;
+            const char* const sectionNames = file.data() + sections[nameTable].sh_offset;
             for (const Elf64_Shdr& table : sections)
             {
                 if (table.sh_type != SHT_SYMTAB) continue;
@@ -1272,13 +1294,27 @@ namespace hrcpp
                 std::vector<Elf64_Sym> symbols(table.sh_size / sizeof(Elf64_Sym));
                 std::memcpy(symbols.data(), file.data() + table.sh_offset, symbols.size() * sizeof(Elf64_Sym));
 
+                // The section each symbol is in, 0 for none. Past 65279 it stands in a table of its own.
+                std::vector<std::size_t> homes(symbols.size());
+                for (std::size_t i = 0; i < symbols.size(); ++i)
+                    homes[i] = symbols[i].st_shndx < SHN_LORESERVE ? symbols[i].st_shndx : 0;
+                for (const Elf64_Shdr& more : sections)
+                    if (more.sh_type == SHT_SYMTAB_SHNDX && &sections[more.sh_link] == &table)
+                        for (std::size_t i = 0; i < std::min<std::size_t>(symbols.size(), more.sh_size / 4); ++i)
+                            if (symbols[i].st_shndx == SHN_XINDEX)
+                            {
+                                std::uint32_t home = 0;
+                                std::memcpy(&home, file.data() + more.sh_offset + i * sizeof home, sizeof home);
+                                homes[i] = home < sections.size() ? home : 0;
+                            }
+                const auto homeOf = [&](const Elf64_Sym& symbol) { return homes[&symbol - symbols.data()]; };
+
                 // What a relocation points at, by content where the place in the file may move.
                 const auto target = [&](const Elf64_Rela& fix) -> std::string {
                     if (ELF64_R_SYM(fix.r_info) >= symbols.size()) return "";
                     const Elf64_Sym& symbol = symbols[ELF64_R_SYM(fix.r_info)];
-                    if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx >= sections.size())
-                        return names + symbol.st_name;
-                    const Elf64_Shdr& in = sections[symbol.st_shndx];
+                    if (!homeOf(symbol)) return names + symbol.st_name;
+                    const Elf64_Shdr& in = sections[homeOf(symbol)];
                     std::string section = sectionNames + in.sh_name;
                     if (section.compare(0, 7, ".rodata") != 0)
                         return ELF64_ST_TYPE(symbol.st_info) == STT_SECTION ? section : names + symbol.st_name;
@@ -1292,7 +1328,7 @@ namespace hrcpp
                         return std::string(data, std::min<std::size_t>(in.sh_entsize, in.sh_size - at));
                     // A named constant, such as a table: all of it, and which part is meant.
                     for (const Elf64_Sym& named : symbols)
-                        if (named.st_shndx == symbol.st_shndx && ELF64_ST_TYPE(named.st_info) == STT_OBJECT &&
+                        if (homeOf(named) == homeOf(symbol) && ELF64_ST_TYPE(named.st_info) == STT_OBJECT &&
                             at >= named.st_value && at - named.st_value < named.st_size &&
                             named.st_size <= in.sh_size - named.st_value)
                             return std::to_string(at - named.st_value) + ":" +
@@ -1307,24 +1343,23 @@ namespace hrcpp
                     if (fixes.sh_type == SHT_RELA && fixes.sh_info < sections.size())
                         fixesOf[fixes.sh_info].push_back(&fixes);
                 const auto defined = [&](const Elf64_Sym& symbol) {
-                    return symbol.st_shndx != SHN_UNDEF && symbol.st_shndx < sections.size() &&
-                           symbol.st_value <= sections[symbol.st_shndx].sh_size &&
-                           symbol.st_size <= sections[symbol.st_shndx].sh_size - symbol.st_value;
+                    return homeOf(symbol) && symbol.st_value <= sections[homeOf(symbol)].sh_size &&
+                           symbol.st_size <= sections[homeOf(symbol)].sh_size - symbol.st_value;
                 };
                 std::map<std::pair<std::size_t, std::size_t>, std::size_t> functionAt; // section, offset
                 for (std::size_t i = 0; i < symbols.size(); ++i)
                     if (ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC && defined(symbols[i]))
-                        functionAt[{symbols[i].st_shndx, symbols[i].st_value}] = i;
+                        functionAt[{homes[i], symbols[i].st_value}] = i;
 
                 // One variable or function; `calls` gets the symbols a function calls.
                 const auto read = [&](const Elf64_Sym& symbol, std::vector<std::size_t>* calls) {
-                    const Elf64_Shdr& in = sections[symbol.st_shndx];
+                    const Elf64_Shdr& in = sections[homeOf(symbol)];
                     std::string content = std::to_string(symbol.st_size) + ":";
                     if (in.sh_type != SHT_NOBITS)
                         content.append(file, in.sh_offset + symbol.st_value, symbol.st_size);
                     else
                         content.append(symbol.st_size, '\0'); // from zero to a value moves it out of .bss
-                    for (const Elf64_Shdr* fixes : fixesOf[symbol.st_shndx])
+                    for (const Elf64_Shdr* fixes : fixesOf[homeOf(symbol)])
                         for (std::size_t i = 0; i < fixes->sh_size / sizeof(Elf64_Rela); ++i)
                         {
                             Elf64_Rela fix;
@@ -1343,8 +1378,8 @@ namespace hrcpp
                             std::size_t called = ELF64_R_SYM(fix.r_info);
                             if (ELF64_ST_TYPE(symbols[called].st_info) == STT_SECTION)
                             {
-                                const auto at = functionAt.find(
-                                    {symbols[called].st_shndx, static_cast<std::size_t>(fix.r_addend + 4)});
+                                const auto at =
+                                    functionAt.find({homes[called], static_cast<std::size_t>(fix.r_addend + 4)});
                                 if (at == functionAt.end()) continue;
                                 called = at->second;
                             }
@@ -1467,7 +1502,6 @@ namespace hrcpp
                 return false;
             file.seekg(0, std::ios::end);
             const std::size_t size = static_cast<std::size_t>(file.tellg());
-            std::vector<Elf64_Shdr> sections(header.e_shnum);
             const auto load = [&](void* into, std::size_t offset, std::size_t length) {
                 if (offset > size || length > size - offset) return false;
                 file.seekg(static_cast<std::streamoff>(offset));
@@ -1479,8 +1513,14 @@ namespace hrcpp
                 return into.empty() || load(&into[0], section.sh_offset, into.size());
             };
             std::string names;
-            if (sections.empty() || !load(sections.data(), header.e_shoff, sections.size() * sizeof(Elf64_Shdr)) ||
-                header.e_shstrndx >= sections.size() || !contents(sections[header.e_shstrndx], names))
+            Elf64_Shdr first;
+            if (!load(&first, header.e_shoff, sizeof first)) return false;
+            if (sectionCount(header, first) > size / sizeof first) return false;
+            std::vector<Elf64_Shdr> sections(sectionCount(header, first));
+            const std::size_t nameTable = sectionNameTable(header, first);
+            if (nameTable >= sections.size() ||
+                !load(sections.data(), header.e_shoff, sections.size() * sizeof first) ||
+                !contents(sections[nameTable], names))
                 return false;
 
             std::map<std::size_t, std::string*> wanted; // by section number
@@ -3247,9 +3287,12 @@ namespace hrcpp
                 m_Data.insert({symbol.key, {address, symbol.size, false, targets.empty() ? 0 : *targets.begin()}});
                 continue;
             }
-            // hrcpp never replaces itself while it is running.
-            if (symbol.key.find("5hrcpp") != std::string::npos) continue;
             const std::size_t separator = symbol.key.find('\n');
+            const std::string name = symbol.key.substr(separator == std::string::npos ? 0 : separator + 1);
+            // hrcpp never replaces itself while it is running. A function of the program that only
+            // takes one of its types has its name too, and is told apart by having changed.
+            if (name.find("5hrcpp") != std::string::npos && !changed.count(name) && m_Functions.count(symbol.key))
+                continue;
             if (separator != std::string::npos &&
                 (program ? m_Ambiguous.count(symbol.key) != 0 : names[symbol.key.substr(0, separator)] > 1))
                 continue;
@@ -3259,7 +3302,6 @@ namespace hrcpp
                 {
                     detail::planRedirect(copy.address, copy.size, address, writes);
                     replaced.insert(copy.module);
-                    const std::string name = symbol.key.substr(separator == std::string::npos ? 0 : separator + 1);
                     if (changed.count(name)) m_Replaced.push_back({copy.address, copy.size, name});
                 }
             if (replaced.empty()) replaced.insert(targets.empty() ? 0 : *targets.begin()); // a new function

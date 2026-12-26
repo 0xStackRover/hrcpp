@@ -577,10 +577,11 @@ namespace
     }
 
     // Rebuilds and restarts until told to stop.
-    void watch(Options options, bool fresh)
+    int watch(Options options, bool fresh) // the exit status
     {
         pid_t running = 0;
         bool attached = false;
+        int status = 0;
         Snapshot built = snapshot(options);
         bool changed = true;
         bool buildChanged = false; // flags or libraries may differ: build all of it and start over
@@ -632,7 +633,11 @@ namespace
                             note("attached to the program (pid " + std::to_string(running) + ")");
                         }
                         attached = true; // one try
-                        if (!running) stopping = 1;
+                        if (!running)
+                        {
+                            status = 1;
+                            stopping = 1;
+                        }
                     }
                     else if (running)
                     {
@@ -685,6 +690,7 @@ namespace
             note("detached: the program (pid " + std::to_string(running) + ") keeps running");
         else
             terminate(running);
+        return status;
     }
 } // namespace
 
@@ -757,6 +763,7 @@ int main(int argc, char** argv)
     signal(SIGPIPE, SIG_IGN); // the program may stop reading
     signal(SIGTTIN, SIG_IGN); // "hrcpp &": reading fails instead of stopping hrcpp
     std::thread(forwardInput).detach();
-    watch(options, fresh);
+    const int exitStatus = watch(options, fresh);
     if (!g_Trigger.empty()) unlink(g_Trigger.c_str());
+    return exitStatus;
 }

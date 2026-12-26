@@ -185,6 +185,30 @@ static void layouts()
     CHECK(!broken);
 }
 
+// More sections than the file header can count, as a large object file of a game engine has.
+static void manySections()
+{
+    const test::Directory dir("hrcpp unit big");
+    std::string pad = "__asm__(\"";
+    for (int i = 0; i < 66000; ++i)
+        pad += ".pushsection .pad" + std::to_string(i) + ",\\\"a\\\"\\n.popsection\\n";
+    pad += "\");\n";
+    const auto build = [&](const std::string& value) {
+        dir.write("a.cpp", pad + "struct World { int ticks; } world;\nint scale = " + value + ";\n");
+        CHECK(detail::execute({"/bin/sh", "-c",
+                               "cd " + detail::quote(dir.path()) +
+                                   " && ${CXX:-c++} -std=c++11 -g -gdwarf-4 -fdata-sections -c a.cpp -o a.o"},
+                              dir.path("log")));
+        return detail::readStarts(dir.path("a.o"));
+    };
+    const detail::Starts before = build("1");
+    CHECK(detail::changedStart(before, build("5"), {}) == "scale");
+    detail::Layouts types;
+    bool broken = false;
+    CHECK(detail::readLayouts(dir.path("a.o"), types, nullptr, &broken));
+    CHECK(!broken && types.count("World"));
+}
+
 #ifdef __x86_64__
 static void roomForJump()
 {
@@ -223,6 +247,7 @@ int main()
     delays();
     logColors();
     layouts();
+    manySections();
     ownObjects();
 #ifdef __x86_64__
     roomForJump();
