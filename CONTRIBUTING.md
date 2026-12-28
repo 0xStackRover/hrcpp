@@ -31,6 +31,7 @@ Repeat with the other compiler: `CXX=clang++ cmake -S . -B build-clang`.
 | `soak_test` | 100 reloads with no leaked maps or files; `soak_test 1000` for more |
 | `program_test` | patching a running multithreaded program: command, library, own build tool |
 | `setup_test` | `hrcpp` alone on Make, CMake and C; restarts, plugins, attach (with gdb) |
+| `engine_test` | an engine-like CMake project: C++20, static libraries, statics, constructors, hidden functions, blocked signals |
 | `edits_test` | one edit after another to a running program: none may be ignored |
 | `cli_test` | the command: restart, daemon, `init`, `.hrcpp`, bad input |
 | `examples_test` | every example, `install.sh`, `find_package`, pkg-config |

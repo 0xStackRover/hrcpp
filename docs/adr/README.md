@@ -20,3 +20,4 @@ number; do not rewrite an accepted one, supersede it.
 - [0015. Attach through gdb](0015-attach-through-gdb.md)
 - [0016. Restart when a thread stays in changed code](0016-restart-for-stuck-threads.md)
 - [0017. Keep the module mode](0017-keep-module-mode.md)
+- [0018. Run no constructors in a patch, and leave users of a file's own data](0018-private-data-and-constructors.md)

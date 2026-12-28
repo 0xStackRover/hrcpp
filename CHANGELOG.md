@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.8.0 (2026-12-28)
+
+From a review for use in a game engine.
+
+- **Fixed:** a patch moved unchanged code onto empty copies of its file's
+  `static` data (crashes, hung job queues). That code now stays as it is;
+  editing it restarts.
+- **Fixed:** a patch constructed the file's globals again on the live program.
+- **Fixed:** a thread that blocks signals froze the program for over a minute.
+- **Fixed:** edits to hidden-visibility functions were reported as patched.
+- **Fixed:** the command crashed a program with its own `operator new`.
+- **Fixed:** the header did not compile with `-fno-exceptions`.
+- **Fixed:** reordered enumerators were patched over stored values; `-g1` and
+  `-fdebug-types-section` builds were patched without comparing types.
+- **Fixed:** as a CMake subproject, the command could not find its agent with
+  separate output directories, and `cmake --install` installed hrcpp
+  (now `HRCPP_INSTALL`).
+- **Fixed:** the generated build ran one compiler per source file.
+- A change to `CMakePresets.json` is now noticed.
+
 ## 0.7.0 (2026-12-25)
 
 - **Fixes 0.6.0:** with `readelf` 2.41 or newer (Ubuntu 24.04 and later), a member

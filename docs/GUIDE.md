@@ -144,12 +144,40 @@ while (running) { reloader.update(); /* ... */ }
 
 **What a patch does not do**
 
-- `static` variables in a changed file start again from their initial value.
+- Code that uses a `static`, anonymous-namespace or hidden variable keeps
+  running as it was, with its values. Editing such a function restarts.
+- A patch runs no constructors. A new or changed global that has to be
+  constructed restarts.
+- Build development binaries with default visibility. Hidden functions cannot
+  be patched: a change to one, or to code in another library that calls it,
+  restarts.
+- A thread that blocks `SIGRTMAX-3`, as some libraries' workers do, cannot be
+  paused: hrcpp restarts instead of patching.
 - Threads are paused with a real-time signal (`SIGRTMAX-3`) and looked through
   with another (`SIGRTMAX-4`): do not use or block them. A `sleep` or
   `epoll_wait` in progress may return early.
 - A thread still inside a changed function five seconds after a patch, such as a
   loop that never returns, would keep the old code: hrcpp restarts.
+
+## CMake presets
+
+`hrcpp` writes a plain `cmake -S . -B .hrcpp-build` step. A project that needs
+a preset's settings can use one that inherits them, with a `.hrcpp` of its own:
+
+```json
+{ "name": "hotreload", "inherits": "dev", "binaryDir": "${sourceDir}/.hrcpp-build",
+  "cacheVariables": {
+    "CMAKE_CXX_FLAGS": "-g -gdwarf-4 -fPIC -ffunction-sections -fpatchable-function-entry=16 -fno-inline -fsemantic-interposition",
+    "CMAKE_EXE_LINKER_FLAGS": "-rdynamic" } }
+```
+
+```
+build = cmake --preset hotreload && cmake --build .hrcpp-build -j 8
+objects = .hrcpp-build
+```
+
+The same flags go in `CMAKE_C_FLAGS` for C sources. Do not turn on
+`CMAKE_INTERPROCEDURAL_OPTIMIZATION`: with it every edit restarts.
 
 ## Reload inside a running program
 
