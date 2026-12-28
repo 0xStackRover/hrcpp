@@ -273,7 +273,8 @@ struct Far
     Far();
 };
 END
-printf '#include "built.h"\nFar::Far() : value(2) {}\n' > far.cpp
+printf '#include "built.h"\nint deeper();\nFar::Far() : value(deeper() + 0) {}\n' > far.cpp
+printf 'int deeper()\n{\n    return 2;\n}\n' > deep.cpp
 cat > main.cpp <<'END'
 #include <cstdio>
 #include <unistd.h>
@@ -289,7 +290,7 @@ int main()
     }
 }
 END
-printf 'app: main.o game.o far.o\n\t$(CXX) main.o game.o far.o -o app\n%%.o: %%.cpp built.h\n\t$(CXX) -std=c++17 $(CXXFLAGS) -c $< -o $@\n' > Makefile
+printf 'app: main.o game.o far.o deep.o\n\t$(CXX) main.o game.o far.o deep.o -o app\n%%.o: %%.cpp built.h\n\t$(CXX) -std=c++17 $(CXXFLAGS) -c $< -o $@\n' > Makefile
 start
 wait_for "title alpha15"
 sed -i 's/speed = 5/speed = 9/' game.cpp
@@ -307,10 +308,13 @@ wait_for "title omega49 9 25"
 # constructors of globals, in the same file and in another
 sed -i 's/value(1)/value(3)/' built.h
 wait_for "title omega49 9 25 32"
-sed -i 's/value(2)/value(4)/' far.cpp
+sed -i 's/+ 0/+ 2/' far.cpp
 wait_for "title omega49 9 25 34"
+# and in a file that only the constructor's own file calls into
+sed -i 's/return 2/return 3/' deep.cpp
+wait_for "title omega49 9 25 35"
 sed -i 's/title %s/now %s/' main.cpp
-wait_for "now omega49 9 25 34"
+wait_for "now omega49 9 25 35"
 wait_for "restarting: main changed"
 stop
 echo "ok starting values and main"

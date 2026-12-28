@@ -209,6 +209,27 @@ static void manySections()
     CHECK(!broken && types.count("World"));
 }
 
+// A constructor's calls are followed from file to file, through every way a name is defined.
+static void globalConstructors()
+{
+    const test::Directory dir("hrcpp unit calls");
+    const auto build = [&](const std::string& name, const std::string& text) {
+        dir.write(name + ".cpp", text);
+        CHECK(detail::execute({"/bin/sh", "-c",
+                               "cd " + detail::quote(dir.path()) + " && ${CXX:-c++} -std=c++11 -O0 -fPIC -c " + name +
+                                   ".cpp -o " + name + ".o"},
+                              dir.path("log")));
+        return std::make_pair(dir.path(name + ".o"), detail::readStarts(dir.path(name + ".o")));
+    };
+    const std::map<std::string, detail::Starts> objects = {
+        build("a", "int make(); int global = make();"), build("b", "int first(); int make() { return first(); }"),
+        build("c", "int second(); __attribute__((weak)) int make() { return second(); }")};
+    detail::Calls known;
+    const std::set<std::string> reached = detail::constructed(objects, known);
+    CHECK(reached.count("_Z4makev") && reached.count("_Z5firstv") && reached.count("_Z6secondv"));
+    CHECK(detail::constructed(objects, known) == reached); // from what is now known
+}
+
 #ifdef __x86_64__
 static void roomForJump()
 {
@@ -248,6 +269,7 @@ int main()
     logColors();
     layouts();
     manySections();
+    globalConstructors();
     ownObjects();
 #ifdef __x86_64__
     roomForJump();

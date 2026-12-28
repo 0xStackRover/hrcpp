@@ -39,7 +39,10 @@ Tried on Godot's editor (2026-12-25, GCC 13, 4 cores, built with SCons): 429,000
 replaceable functions in 2,848 object files. Attaching took 5 s and reading
 74,000 types 23 s, in the background. An edit to `scene_tree.cpp` was in the
 running editor 40 s after the save, nearly all of it SCons; the patch itself took
-2.4 s. Godot appends `-fPIE`, so it needs the compiler wrapper in the
+2.4 s. Its global constructors reach 278 functions (0.1%) in 52 files, so
+editing one of those restarts it; finding them takes 0.2 s a patch (2026-12-28).
+A first edit made while the object files are still being read waits for that,
+about 3 minutes in an unoptimised build of hrcpp. Godot appends `-fPIE`, so it needs the compiler wrapper in the
 [guide](GUIDE.md).
 
 Other compiled languages: C is patched like C++. Rust is loaded as a module.

@@ -51,7 +51,7 @@ ship. If the build makes several programs, name one with `run = ...`.
 | You change | hrcpp |
 |---|---|
 | Code | patches the running program; globals keep their values |
-| `main`, or a global's starting value or constructor | restarts it: neither can be taken over while running |
+| `main`, or a global's starting value or constructor, including what the constructor calls in other files | restarts it: neither can be taken over while running. Calls through a virtual function or a function pointer are not followed |
 | A plugin opened with `dlopen` | patches that plugin, not others with the same names |
 | The members or layout of a type | restarts it |
 | A build file, flags, a linked library | builds everything and restarts it |

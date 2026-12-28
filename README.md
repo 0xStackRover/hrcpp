@@ -263,7 +263,6 @@ auto* tick = reloader.function<void()>("tick"); // stays valid across patches
 ## To do
 
 - [ ] Try it on more real engines (Godot's editor patches; see [PLATFORMS](docs/PLATFORMS.md))
-- [ ] Follow a global's constructor into the files it calls
 - [ ] Patching for Rust and other compiled languages (today: module swap, or restart)
 - [ ] macOS and Windows
 
