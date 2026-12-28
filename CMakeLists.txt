@@ -1,6 +1,6 @@
 # Optional: include/hrcpp.h works on its own.
 cmake_minimum_required(VERSION 3.16)
-project(hrcpp VERSION 0.7.0 LANGUAGES CXX)
+project(hrcpp VERSION 0.8.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "hrcpp supports Linux only")
@@ -14,6 +14,8 @@ else()
 endif()
 option(HRCPP_BUILD_TOOL "Build the hrcpp command" ${HRCPP_IS_TOP_LEVEL})
 option(HRCPP_BUILD_TESTS "Build the hrcpp test" ${HRCPP_IS_TOP_LEVEL})
+
+option(HRCPP_INSTALL "Add hrcpp to 'cmake --install'" ${HRCPP_IS_TOP_LEVEL})
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -31,17 +33,31 @@ if(HRCPP_BUILD_TOOL)
     add_executable(hrcpp_cli tools/hrcpp.cpp)
     set_target_properties(hrcpp_cli PROPERTIES OUTPUT_NAME hrcpp)
     target_link_libraries(hrcpp_cli PRIVATE hrcpp::hrcpp)
-    install(TARGETS hrcpp_cli)
+    if(HRCPP_INSTALL)
+        install(TARGETS hrcpp_cli)
+    endif()
 
     # Loaded into a running program. Hidden symbols: it must not clash with the program's own copy.
     add_library(hrcpp_agent MODULE tools/agent.cpp)
     target_link_libraries(hrcpp_agent PRIVATE hrcpp::hrcpp)
     set_target_properties(hrcpp_agent PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     target_link_options(hrcpp_agent PRIVATE -Wl,-Bsymbolic)
+    # Beside the command, wherever the parent project puts programs and libraries.
+    set_target_properties(hrcpp_agent PROPERTIES LIBRARY_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:hrcpp_cli>)
+    # A C++ library of its own: the agent starts before a program's own operator new is ready.
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_LINK_OPTIONS -static-libstdc++)
+    check_cxx_source_compiles("#include <iostream>\nint main() { std::cout << 1; }" HRCPP_STATIC_LIBSTDCXX)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    if(HRCPP_STATIC_LIBSTDCXX)
+        target_link_options(hrcpp_agent PRIVATE -static-libstdc++ -Wl,--exclude-libs,ALL)
+    endif()
     add_dependencies(hrcpp_cli hrcpp_agent)
     file(RELATIVE_PATH HELPER_DIR ${CMAKE_INSTALL_FULL_BINDIR} ${CMAKE_INSTALL_FULL_LIBDIR}/hrcpp)
     target_compile_definitions(hrcpp_cli PRIVATE HRCPP_HELPER_DIR="${HELPER_DIR}")
-    install(TARGETS hrcpp_agent LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/hrcpp)
+    if(HRCPP_INSTALL)
+        install(TARGETS hrcpp_agent LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/hrcpp)
+    endif()
 endif()
 
 if(HRCPP_BUILD_TESTS)
@@ -63,6 +79,8 @@ if(HRCPP_BUILD_TESTS)
                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/program_test.sh $<TARGET_FILE:hrcpp_cli>)
             add_test(NAME setup_test
                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/setup_test.sh $<TARGET_FILE:hrcpp_cli>)
+            add_test(NAME engine_test
+                COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/engine_test.sh $<TARGET_FILE:hrcpp_cli>)
             add_test(NAME edits_test
                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test/edits_test.sh $<TARGET_FILE:hrcpp_cli>)
             set_tests_properties(edits_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
@@ -71,6 +89,9 @@ if(HRCPP_BUILD_TESTS)
     endif()
 endif()
 
+if(NOT HRCPP_INSTALL)
+    return()
+endif()
 set(HRCPP_CMAKE_DIR ${CMAKE_INSTALL_DATADIR}/cmake/hrcpp)
 install(FILES include/hrcpp.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 write_basic_package_version_file(hrcppConfigVersion.cmake

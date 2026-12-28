@@ -160,6 +160,25 @@ static void layouts()
         if (unit) *unit = units[0];
         return types;
     };
+    // Types that cannot be seen must not pass for types that did not change.
+    for (const std::string flags : {"-gdwarf-4 -fdebug-types-section", "-g1"})
+    {
+        read(first, "-gdwarf-4", nullptr);
+        CHECK(detail::execute(
+            {"/bin/sh", "-c",
+             "cd " + detail::quote(dir.path()) + " && ${CXX:-c++} -std=c++11 -g " + flags + " -c a.cpp -o a.o"},
+            dir.path("log")));
+        detail::Layouts types;
+        std::vector<detail::Unit> units;
+        bool broken = false;
+        const bool seen = detail::readLayouts(dir.path("a.o"), types, &units, &broken);
+        // Clang's producer does not say -g1; its line tables have no types and no unit of them.
+        CHECK(!seen || broken || !types.empty());
+    }
+    // A value added before others changes what stored ones mean.
+    CHECK(!detail::changedLayout(read("enum class State { Idle, Run }; State state;\n", "-gdwarf-4", nullptr),
+                                 read("enum class State { Idle, Walk, Run }; State state;\n", "-gdwarf-4", nullptr))
+               .empty());
     for (const std::string flags : {"-gdwarf-4", "-gdwarf-5"})
     {
         detail::Unit unit;

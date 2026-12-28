@@ -62,7 +62,8 @@ namespace
     {
         return hrcpp::detail::isSource(path) || hrcpp::detail::isHeader(path) ||
                hrcpp::detail::hasExtension(path, options.extensions.c_str()) || name == "CMakeLists.txt" ||
-               name == "Makefile" || name == "Cargo.toml" || name == "go.mod";
+               name == "CMakePresets.json" || name == "CMakeUserPresets.json" || name == "Makefile" ||
+               name == "Cargo.toml" || name == "go.mod";
     }
 
     // Hidden directories and build trees are skipped, so a build cannot retrigger itself.
@@ -249,6 +250,8 @@ namespace
     // The .hrcpp file for the project in this directory, "" when its build tool is not recognised.
     std::string setup()
     {
+        // A bare -j would start one compiler per source file.
+        const std::string jobs = std::to_string(std::max(1u, std::thread::hardware_concurrency()));
         if (exists("Cargo.toml")) return "build = cargo build\nrun = cargo run\n";
         if (exists("go.mod")) return "build = go build -o app .\nrun = ./app\n";
         if (exists("build.zig")) return "build = zig build\nrun = zig build run\n";
@@ -256,17 +259,23 @@ namespace
         {
             const char* compiler = std::getenv("CXX");
             const std::string flags = "-O2 " + patchFlags(compiler && *compiler ? compiler : "c++");
-            return "# A build directory of hrcpp's own, so that yours stays as it is.\n"
+            const bool presets = exists("CMakePresets.json");
+            return std::string(presets ? "# This project has presets: see \"CMake presets\" in the guide if this "
+                                         "does not configure.\n"
+                                       : "") +
+                   "# A build directory of hrcpp's own, so that yours stays as it is.\n"
                    "build = cmake -S . -B .hrcpp-build \"-DCMAKE_C_FLAGS=" +
                    flags + "\" \"-DCMAKE_CXX_FLAGS=" + flags +
-                   "\" -DCMAKE_EXE_LINKER_FLAGS=-rdynamic && cmake --build .hrcpp-build -j\n"
+                   "\" -DCMAKE_EXE_LINKER_FLAGS=-rdynamic && cmake --build .hrcpp-build -j " + jobs +
+                   "\n"
                    "objects = .hrcpp-build\n";
         }
         if (hasMakefile())
         {
             const std::string cc = makeVariable("CC", "cc"), cxx = makeVariable("CXX", "c++");
             const std::string flags = patchFlags(cxx) + " -rdynamic";
-            return "build = make -j CC=\"" + cc + " " + flags + "\" CXX=\"" + cxx + " " + flags + "\"\nobjects = .\n";
+            return "build = make -j " + jobs + " CC=\"" + cc + " " + flags + "\" CXX=\"" + cxx + " " + flags +
+                   "\"\nobjects = .\n";
         }
         return "";
     }

@@ -185,6 +185,6 @@ make -s EXTRA="-DUSE_LIBRARY -I$repo/include"
 sed -i "s|^build = make|build = make EXTRA='-DUSE_LIBRARY -I$repo/include'|" .hrcpp
 start "$hrcpp"
 edit_and_check
-[ "$(grep -c '\[hrcpp\] replaced' out.log)" -le 12 ] || { echo "FAILED: patched twice"; grep hrcpp out.log; exit 1; }
+[ "$(grep -c '\] patched ' out.log)" -le 12 ] || { echo "FAILED: patched twice"; grep hrcpp out.log; exit 1; }
 stop
 echo "ok both"

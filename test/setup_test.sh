@@ -323,9 +323,8 @@ echo "ok starting values and main"
 project plugins
 for one in a b; do
     cat > $one.cpp <<END
-static int calls;
-int ${one}_total = 0;
-extern "C" int plugin_update() { return ++calls * 0 + 1; }
+int ${one}_calls = 0;
+extern "C" int plugin_update() { return ++${one}_calls * 0 + 1; }
 END
 done
 cat > main.cpp <<'END'
@@ -427,13 +426,13 @@ echo "ok closed during build"
 # A global that two plugins both define cannot be told apart: restart, never patch the wrong one.
 cd "$dir/plugins"
 rm -f close-b *.o *.so app
-sed -i 's/^int [ab]_total = 0;/int shared_total = 0;/; s/return ++calls \* 0 + [0-9]*;/return ++calls * 0 + 1 + shared_total;/' a.cpp b.cpp
+sed -i 's/^int [ab]_calls = 0;/int shared_total = 0;/; s/return ++[ab]_calls \* 0 + [0-9]*;/return 1 + shared_total;/' a.cpp b.cpp
 export CXXFLAGS="$flags"
 make -s
 start
 wait_for "plugins 1 1"
 wait_for "loaded .*libb.so"
-sed -i 's/0 + 1 + /0 + 2 + /' a.cpp
+sed -i 's/return 1 + /return 2 + /' a.cpp
 wait_for "restarting: two loaded libraries define shared_total"
 wait_for "plugins 2 1"
 stop

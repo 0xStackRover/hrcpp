@@ -29,8 +29,12 @@ main() {
     $cxx -std=c++11 -O2 -pthread -I"$source/include" "$source/tools/hrcpp.cpp" -o "$work/hrcpp" -ldl
 
     echo "building the helper that patches running programs"
-    $cxx -std=c++11 -O2 -pthread -shared -fPIC -fvisibility=hidden -Wl,-Bsymbolic -I"$source/include" \
-        "$source/tools/agent.cpp" -o "$work/libhrcpp_agent.so" -ldl
+    # With a C++ library of its own where there is a static one (libstdc++-static on some systems).
+    agent() {
+        $cxx -std=c++11 -O2 -pthread -shared -fPIC -fvisibility=hidden -Wl,-Bsymbolic -I"$source/include" \
+            "$source/tools/agent.cpp" -o "$work/libhrcpp_agent.so" -ldl "$@"
+    }
+    agent -static-libstdc++ -Wl,--exclude-libs,ALL 2>/dev/null || agent
 
     version=$(sed -n 's/^project(hrcpp VERSION \([0-9.]*\).*/\1/p' "$source/CMakeLists.txt")
     sed -e 's|@CMAKE_INSTALL_INCLUDEDIR@|include|' -e "s|@PROJECT_VERSION@|$version|" \
