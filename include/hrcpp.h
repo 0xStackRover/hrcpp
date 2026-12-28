@@ -1268,6 +1268,7 @@ namespace hrcpp
         // starting values of globals, which keep their current ones. A change to either shows as a
         // different number for that name.
         using Starts = std::map<std::string, std::size_t>;
+        using Calls = std::map<std::string, std::set<std::string>>; // function, what it calls in other files
 
         inline bool isStartup(const std::string& function) // runs the constructors of a file's globals
         {
@@ -1276,7 +1277,7 @@ namespace hrcpp
                    function.compare(0, 21, "__cxx_global_var_init") == 0;
         }
 
-        inline Starts readStarts(const std::string& object)
+        inline Starts readStarts(const std::string& object, Calls* calls = nullptr)
         {
             Starts starts;
             const std::string file = readBinary(object);
@@ -1389,7 +1390,7 @@ namespace hrcpp
                 };
 
                 // A function together with what it calls in this file, such as a global's constructor.
-                // shortcut: a constructor's own calls into other files are not followed.
+                // What it calls in other files is noted in `outside`, and followed by constructed().
                 std::map<std::size_t, std::pair<std::string, std::vector<std::size_t>>> functions;
                 const auto closure = [&](std::size_t first, std::set<std::string>* outside) {
                     std::map<std::string, std::string> reached; // by name, so order in the file is no change
@@ -1458,7 +1459,7 @@ namespace hrcpp
                         else if (name == "main")
                             starts[name] = std::hash<std::string>()(read(symbol, nullptr));
                         else if (shared) // counts only if another file's global is built by it
-                            starts["@" + name] = closure(i, nullptr);
+                            starts["@" + name] = closure(i, calls ? &(*calls)[name] : nullptr);
                         for (const std::string& other : outside)
                             starts["?" + other] = 0;
                     }
@@ -1469,6 +1470,65 @@ namespace hrcpp
                 }
             }
             return starts;
+        }
+
+        // Every function that runs while globals are built, in whichever file: what the startup code
+        // calls ("?name"), and what those call in turn. Only the objects on that way are read again,
+        // and what is learnt stays in `known`. An old answer stays good: a function on the way that
+        // comes to call something else has changed, and that restarts the program.
+        // shortcut: not what is reached through a virtual call or a function pointer.
+        inline std::set<std::string> constructed(const std::map<std::string, Starts>& objects, Calls& known)
+        {
+            std::set<std::string> reached;
+            std::vector<std::string> next;
+            const auto reach = [&](const std::string& name) {
+                if (reached.insert(name).second) next.push_back(name);
+            };
+            for (const auto& object : objects)
+                for (auto start = object.second.lower_bound("?");
+                     start != object.second.end() && start->first[0] == '?'; ++start)
+                    reach(start->first.substr(1));
+            std::map<std::string, Calls> read; // by object
+            while (!next.empty())
+            {
+                const std::string name = next.back();
+                next.pop_back();
+                auto found = known.find(name);
+                if (found == known.end())
+                {
+                    Calls::mapped_type calls;
+                    std::set<std::size_t> seen; // one object for each way it is defined
+                    bool complete = true;
+                    for (const auto& object : objects)
+                    {
+                        const auto defined = object.second.find("@" + name);
+                        if (defined == object.second.end() || !seen.insert(defined->second).second) continue;
+                        auto once = read.find(object.first);
+                        if (once == read.end())
+                        {
+                            Calls of;
+                            if (readStarts(object.first, &of).empty())
+                            {
+                                complete = false; // being rewritten: ask again next time
+                                continue;
+                            }
+                            once = read.emplace(object.first, std::move(of)).first;
+                        }
+                        const Calls::mapped_type& more = once->second[name];
+                        calls.insert(more.begin(), more.end());
+                    }
+                    if (!complete || seen.empty()) // not all known, or not from these objects
+                    {
+                        for (const std::string& call : calls)
+                            reach(call);
+                        continue;
+                    }
+                    found = known.emplace(name, std::move(calls)).first;
+                }
+                for (const std::string& call : found->second)
+                    reach(call);
+            }
+            return reached;
         }
 
         // The first name that would not be taken over, or "".
@@ -1977,6 +2037,7 @@ namespace hrcpp
             bool broken;                                  // part of it could not be read
             std::map<int, std::set<std::string>> sources; // of each binary, from its debug information
             std::map<std::string, Starts> starts;         // of each object file, as it is running
+            detail::Calls calls;                          // on the way from global constructors
         };
 
         // Of the rebuilt objects, those that belong in this program. A build may also rebuild tests
@@ -2563,7 +2624,8 @@ namespace hrcpp
                                  starts = detail::readStarts(object.first);
                                  if (direct.empty() && starts.count("!")) direct = object.first;
                              }
-                             if (!direct.empty()) // said now, not at the first edit
+                             detail::constructed(types->starts, types->calls); // now, not at the first edit
+                             if (!direct.empty())                              // said now, not at the first edit
                                  detail::note("error: " + direct +
                                               " was built without -fPIC (does -fPIE follow it?), so a change to "
                                               "it restarts the program instead of patching it");
@@ -2863,10 +2925,7 @@ namespace hrcpp
                         result.types[added.first].insert(added.second.begin(), added.second.end());
                     patch.objects[object] = changed.objects[object];
                 }
-                std::set<std::string> constructs; // what runs for globals in another file
-                for (const auto& object : program->starts)
-                    for (const auto& start : object.second)
-                        if (start.first[0] == '?') constructs.insert(start.first.substr(1));
+                const std::set<std::string> constructs = detail::constructed(program->starts, program->calls);
                 for (const std::string& object : own)
                 {
                     detail::Starts& now = result.starts[object] = detail::readStarts(object);

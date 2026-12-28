@@ -12,6 +12,8 @@
 - Patches programs built with ThreadSanitizer.
 - Says at the start when a build's `-fPIE` keeps its objects out of patches.
 - A Rust example.
+- **Fixed:** a change in a function that a global's constructor reaches through
+  another file was ignored.
 - **Fixed:** a function of yours that takes a `hrcpp` type, such as
   `HotReloader&`, was never patched.
 - **Fixed:** an object file with more than 65,279 sections restarted on every edit.
